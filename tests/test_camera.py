@@ -198,8 +198,14 @@ class TestComelitCamera:
     def test_device_info_returns_dict(self):
         cam = self._make_camera()
         info = cam.device_info
-        assert isinstance(info, dict)
-        ids = info.get("identifiers", set())
+        # HA 2026.11 exposes DeviceInfo as an attribute container, not a dict.
+        if isinstance(info, dict):
+            ids = info.get("identifiers", set())
+            manufacturer = info.get("manufacturer")
+        else:
+            ids = getattr(info, "identifiers", set())
+            manufacturer = getattr(info, "manufacturer", None)
+        assert manufacturer == "Comelit"
         assert any("entry_abc_camera_5" in str(i) for i in ids)
 
     @pytest.mark.asyncio
@@ -419,6 +425,9 @@ class _FakeWs:
 def _wire_hass(cam):
     """Give the entity a hass whose background tasks actually run."""
     hass = MagicMock()
+    # Empty dict, not a MagicMock: get_go2rtc() must take its legacy fallback
+    # path here (the managed go2rtc config is absent in these unit tests).
+    hass.data = {}
     hass.async_create_background_task = lambda coro, name: asyncio.get_event_loop().create_task(coro)
     cam.hass = hass
     return hass

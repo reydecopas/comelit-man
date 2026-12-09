@@ -128,6 +128,9 @@ def _make_config() -> DeviceConfig:
 def _make_coordinator(*, with_client: bool = False) -> ComelitLocalCoordinator:
     """Create a coordinator with all HA dependencies mocked out."""
     hass = MagicMock()
+    # get_go2rtc() reads hass.data; an empty dict selects the legacy fallback
+    # instead of returning a MagicMock "managed" config.
+    hass.data = {}
     coordinator = ComelitLocalCoordinator.__new__(ComelitLocalCoordinator)
     coordinator.hass = hass
     coordinator.host = "127.0.0.1"
@@ -1449,6 +1452,59 @@ class TestGo2RtcRegistration:
         with patch("custom_components.comelit_man.coordinator.async_get_clientsession") as get_session:
             await coord._register_go2rtc_stream()
         get_session.assert_not_called()
+
+
+class TestHaManagedGo2rtc:
+    """get_go2rtc prefers HA's managed instance (unix socket + auth)."""
+
+    @pytest.mark.asyncio
+    async def test_register_uses_ha_managed_session_and_url(self):
+        from custom_components.comelit_man.go2rtc_helper import DATA_GO2RTC
+
+        coord = _make_coordinator()
+        coord._rtsp_url = "rtsp://127.0.0.1:8557/intercom"
+        unix_session = MagicMock()
+        resp = MagicMock()
+        resp.status = 200
+        resp.__aenter__ = AsyncMock(return_value=resp)
+        resp.__aexit__ = AsyncMock(return_value=False)
+        unix_session.put = MagicMock(return_value=resp)
+        coord.hass.data = {
+            DATA_GO2RTC: MagicMock(session=unix_session, url="http://unix:/tmp/go2rtc.sock:"),
+        }
+
+        with patch(
+            "custom_components.comelit_man.coordinator.async_get_clientsession",
+            return_value=MagicMock(),
+        ):
+            await coord._register_go2rtc_stream()
+
+        unix_session.put.assert_called_once()
+        url = unix_session.put.call_args.args[0]
+        assert url.startswith("http://unix:/tmp/go2rtc.sock:")
+
+    def test_get_go2rtc_falls_back_without_config(self):
+        from custom_components.comelit_man.go2rtc_helper import LEGACY_API_URL, get_go2rtc
+
+        session = MagicMock()
+        got_session, url = get_go2rtc(MagicMock(data={}), session)
+        assert got_session is session
+        assert url == LEGACY_API_URL
+
+    def test_get_go2rtc_prefers_managed_config(self):
+        from custom_components.comelit_man.go2rtc_helper import DATA_GO2RTC, get_go2rtc
+
+        managed = MagicMock(session="s1", url="http://unix:/run/g2/")
+        got_session, url = get_go2rtc(MagicMock(data={DATA_GO2RTC: managed}), "fallback")
+        assert got_session == "s1"
+        assert url == "http://unix:/run/g2"
+
+    def test_get_go2rtc_ignores_config_without_session(self):
+        from custom_components.comelit_man.go2rtc_helper import DATA_GO2RTC, LEGACY_API_URL, get_go2rtc
+
+        got_session, url = get_go2rtc(MagicMock(data={DATA_GO2RTC: MagicMock(session=None)}), "fallback")
+        assert got_session == "fallback"
+        assert url == LEGACY_API_URL
 
 
 class TestInboundRingDedup:
