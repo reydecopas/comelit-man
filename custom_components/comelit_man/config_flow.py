@@ -16,11 +16,16 @@ if TYPE_CHECKING:
 from .auth import authenticate
 from .client import IconaBridgeClient
 from .const import (
+    CONF_APT_SUBADDRESS,
+    CONF_CAMERA_LABEL_1,
+    CONF_CAMERA_LABEL_2,
     CONF_CREATE_USER,
     CONF_ENABLE_NOTIFICATIONS,
     CONF_HTTP_PORT,
     CONF_MICROPHONE_GAIN,
     CONF_VIDEO_QUALITY,
+    DEFAULT_CAMERA_LABEL_1,
+    DEFAULT_CAMERA_LABEL_2,
     DEFAULT_HTTP_PORT,
     DEFAULT_MICROPHONE_GAIN,
     DEFAULT_PORT,
@@ -348,6 +353,9 @@ class ComelitLocalOptionsFlow(config_entries.OptionsFlowWithReload):
             return self.async_create_entry(title="", data=user_input)
 
         current = self._config_entry.options.get(CONF_ENABLE_NOTIFICATIONS, True)
+        label_1 = self._config_entry.options.get(CONF_CAMERA_LABEL_1) or DEFAULT_CAMERA_LABEL_1
+        label_2 = self._config_entry.options.get(CONF_CAMERA_LABEL_2) or DEFAULT_CAMERA_LABEL_2
+        subaddress = self._config_entry.options.get(CONF_APT_SUBADDRESS) or ""
         return self.async_show_form(
             step_id="init",
             data_schema=vol.Schema(
@@ -361,6 +369,9 @@ class ComelitLocalOptionsFlow(config_entries.OptionsFlowWithReload):
                         CONF_MICROPHONE_GAIN,
                         default=self._config_entry.options.get(CONF_MICROPHONE_GAIN, DEFAULT_MICROPHONE_GAIN),
                     ): vol.In(MICROPHONE_GAIN_PROFILES),
+                    vol.Optional(CONF_CAMERA_LABEL_1, default=label_1): str,
+                    vol.Optional(CONF_CAMERA_LABEL_2, default=label_2): str,
+                    vol.Optional(CONF_APT_SUBADDRESS, default=str(subaddress)): str,
                 }
             ),
         )

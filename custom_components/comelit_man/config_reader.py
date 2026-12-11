@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any
 
@@ -11,6 +12,29 @@ from .exceptions import ProtocolError
 from .models import Camera, DeviceConfig, Door
 
 _LOGGER = logging.getLogger(__name__)
+
+_SENSITIVE_KEY_PARTS = ("password", "token", "secret")
+
+
+def redact_config(value: Any) -> Any:
+    """Return a log-safe copy of the UCFG map.
+
+    The installation map carries the RTSP credentials of the cameras. They
+    are useful to the integration but must never end up in shared logs.
+    """
+    if isinstance(value, dict):
+        return {
+            key: "***" if any(part in str(key).lower() for part in _SENSITIVE_KEY_PARTS) else redact_config(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [redact_config(item) for item in value]
+    if isinstance(value, str) and "://" in value and "@" in value:
+        # rtsp://user:pass@host/... -> rtsp://***:***@host/...
+        scheme, rest = value.split("://", 1)
+        host = rest.rsplit("@", 1)[1]
+        return f"{scheme}://***:***@{host}"
+    return value
 
 
 async def get_device_config(client: IconaBridgeClient) -> DeviceConfig:
@@ -24,8 +48,12 @@ async def get_device_config(client: IconaBridgeClient) -> DeviceConfig:
         "message-id": int(ViperMessageId.UCFG),
     }
 
+    _LOGGER.debug("UCFG get-configuration request: %s", msg)
     response = await client.send_json(channel, msg)
-    _LOGGER.debug("Config response keys: %s", list(response.keys()))
+    _LOGGER.debug(
+        "UCFG get-configuration response (passwords redacted):\n%s",
+        json.dumps(redact_config(response), indent=2, ensure_ascii=False),
+    )
 
     code = response.get("response-code", 0)
     if code != 200:

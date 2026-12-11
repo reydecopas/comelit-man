@@ -7,7 +7,7 @@ import contextlib
 import logging
 import time
 from datetime import timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import aiohttp
 
@@ -19,6 +19,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .auth import authenticate
@@ -26,9 +27,14 @@ from .channels import ChannelType
 from .client import IconaBridgeClient
 from .config_reader import get_device_config
 from .const import (
+    CONF_APT_SUBADDRESS,
+    CONF_CAMERA_LABEL_1,
+    CONF_CAMERA_LABEL_2,
     CONF_ENABLE_NOTIFICATIONS,
     CONF_MICROPHONE_GAIN,
     CONF_VIDEO_QUALITY,
+    DEFAULT_CAMERA_LABEL_1,
+    DEFAULT_CAMERA_LABEL_2,
     DEFAULT_MICROPHONE_GAIN,
     DEFAULT_VIDEO_QUALITY,
     DOMAIN,
@@ -40,6 +46,13 @@ from .exceptions import AuthenticationError, DoorOpenError
 from .go2rtc_helper import get_go2rtc
 from .models import DeviceConfig, Door, PushEvent
 from .push import register_push, send_push_keepalive
+from .route_identifier import (
+    LEARN_DISTANCE,
+    fingerprint,
+    hamming,
+    identify,
+    is_usable_hash,
+)
 from .rtsp_server import LocalRtspServer
 from .video_call import VideoCallSession
 from .vip_listener import VipEventListener
@@ -55,6 +68,70 @@ RING_DEDUP_WINDOW = 120.0
 # a ring this recently; otherwise it is video-teardown / CTPP-init tail.
 MISSED_CALL_WINDOW = 45.0
 MANUAL_AUDIO_REOPEN_DELAY = 20.0  # MT-6741W live-tested interval after an audio call
+
+# Hardware settling cooldown between video sessions (seconds).
+# Field-measured 2026-11-20: 1.5 s makes the panel serve a corrupt stream
+# after a selector switch; 3 s worked, 5-6 s leaves a safe margin.
+# This is the guard for automatic restarts (CALL_END/timeout): waiting keeps
+# the panel from cycling and the physical relay from clicking every 2-3 s.
+RELAY_SETTLE_COOLDOWN = 5.5
+
+# Intentional selector switches: a call placed 0.02 s or 0.35 s after
+# RELEASE keeps the old entrance, so a switch waits for the panel to tear the
+# previous call down (RELAY_SETTLE_COOLDOWN). The flip is not fully
+# deterministic from the client side (field-measured 2026-11-27: a call from
+# idle sometimes advances it and sometimes not), so callers always verify the
+# new view instead of trusting the advance.
+IMMEDIATE_RESWITCH_SETTLE = RELAY_SETTLE_COOLDOWN
+
+# Entrance route persistence: the relay position is physical state the panel
+# does not report, so it survives integration restarts. One fingerprint per
+# camera slot is learned from the first frame of each panel; extra references
+# cover the same entrance seen under different light (day vs IR/night).
+ROUTE_STORE_VERSION = 1
+ROUTE_SLOTS = ("cam1", "cam2")
+ROUTE_EXTRA_REF_MAX = 3
+# A measured frame this far from the slot's existing references is a
+# different view of the same entrance (typically day vs night): keep it.
+ROUTE_REF_APPEND_MIN = 8
+# Do not store a near-duplicate of a reference already known.
+ROUTE_REF_DUPLICATE_DISTANCE = 4
+# How many decoded frames an unidentified session may consume before the
+# route stays "unknown" (a corrupt first frame after a switch is common).
+# A switch spends two samples on the relay settling and two more confirming
+# the new view, so the budget must cover both phases plus retries.
+ROUTE_ID_MAX_ATTEMPTS = 8
+
+# open_entrance choreography: how long to wait for the (new) camera's first
+# video SSRC after a start/toggle, and how often to poll the active slot.
+# The immediate re-call plus panel re-arm fits comfortably in this window.
+CAMERA_SWITCH_TIMEOUT = 20.0
+CAMERA_WAIT_POLL = 0.25
+
+
+def _assign_camera_slot(seen: dict[int, str], active: str | None, ssrc: int) -> str:
+    """Map a video SSRC to a camera slot ("cam1"/"cam2").
+
+    Pure function of the learned mapping and the active slot so the policy
+    is easy to unit test. Rules:
+    - Known SSRC keeps its slot (same camera re-selected).
+    - First-ever SSRC takes cam1.
+    - Unseen SSRC takes the slot opposite to the currently active one — the
+      panel alternates cameras on every new call, and after a power cut both
+      SSRCs change, so "the other one than before" is the best available
+      guess for which physical camera is now streaming.
+    """
+    known = seen.get(ssrc)
+    if known is not None:
+        return known
+    if not seen:
+        return "cam1"
+    if active == "cam1":
+        return "cam2"
+    if active == "cam2":
+        return "cam1"
+    used = set(seen.values())
+    return "cam2" if "cam1" in used else "cam1"
 
 
 class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
@@ -139,6 +216,49 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
         # — without it, picture-entity locks to the transport it picked
         # at first stream_source() call and never upgrades from MJPEG.
         self._on_video_state_change: dict[Callable[[], Awaitable[None]], None] = {}
+        # Camera selector tracking. The entrance panel routes two physical
+        # cameras (and the door strike) through a selector relay that
+        # advances on every new call; each camera encodes RTP with its own
+        # SSRC, so the SSRC anchors a session to a slot. Slots are
+        # "cam1"/"cam2" and the user-facing labels live in entry options.
+        self._camera_slots: dict[int, str] = {}  # video ssrc -> slot
+        self._camera_ssrc: int | None = None
+        # Panel routing state. cam1 is the panel's natural/default camera:
+        # fresh outbound calls always answer on it, and the relay returns
+        # there when the panel idles out (field-observed 2026-11-16).
+        self._active_camera_slot: str | None = "cam1"
+        self._camera_slot_mono: float | None = None  # last slot change (monotonic)
+        # Slot the first video SSRC of the session about to start should be
+        # assigned ("cam1" for outbound starts, the advance for toggles).
+        # Consumed by _on_video_ssrc on the session's first SSRC.
+        self._camera_expectation: str | None = None
+        # Entrance route identification (2026-11-20). The relay position is
+        # physical state the panel never reports, and the RTP SSRC is re-armed
+        # on every call, so neither says which entrance is streaming. The view
+        # does: one dHash per slot, compared against the session's first
+        # decoded frame. References and the last known route are persisted, so
+        # the selector survives restarts instead of assuming "cam1".
+        self._route_store: Store[dict[str, Any]] = Store(
+            hass, ROUTE_STORE_VERSION, f"{DOMAIN}.route.{entry.entry_id}"
+        )
+        self._route_refs: dict[str, int] = {}
+        self._route_extra_refs: dict[str, list[int]] = {}
+        self._route_store_loaded: bool = False
+        self._route_id_pending: bool = False
+        self._route_id_done: bool = False
+        self._route_id_attempts: int = 0
+        # First matching slot; a second, agreeing sample is required before
+        # accepting a "measured" match (early frames after a switch can still
+        # show the previous entrance).
+        self._route_id_candidate: str | None = None
+        # Frames to discard right after a selector switch (relay settling).
+        self._route_id_skip: int = 0
+        # How the current slot was decided: "measured" (reference match),
+        # "learned" (second entrance seen for the first time), "bootstrap"
+        # (first reference, trusting the panel's idle default), "fallback"
+        # (armed expectation after an inconclusive frame) or "unknown".
+        self._route_confidence: str = "unknown"
+        self._last_video_stop_mono: float = 0.0  # hardware settling timestamp
 
     @property
     def device_config(self) -> DeviceConfig | None:
@@ -154,6 +274,406 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
     def rtsp_server(self) -> LocalRtspServer | None:
         """Return the persistent RTSP server instance."""
         return self._rtsp_server
+
+    @property
+    def active_camera_slot(self) -> str | None:
+        """Return the currently active camera slot ("cam1"/"cam2"), or None."""
+        return self._active_camera_slot
+
+    @property
+    def camera_ssrc(self) -> int | None:
+        """Return the last video RTP SSRC seen, or None when not streaming."""
+        return self._camera_ssrc
+
+    @property
+    def camera_slot_map(self) -> dict[int, str]:
+        """Return the learned video-SSRC -> camera-slot mapping."""
+        return dict(self._camera_slots)
+
+    @property
+    def route_references(self) -> dict[str, int]:
+        """Return the per-slot frame fingerprints used to identify the route."""
+        return dict(self._route_refs)
+
+    @property
+    def route_extra_references(self) -> dict[str, list[int]]:
+        """Return the extra (day/night) fingerprints learned per slot."""
+        return {slot: list(refs) for slot, refs in self._route_extra_refs.items()}
+
+    @property
+    def route_identification_pending(self) -> bool:
+        """True while the session's first frame has not been identified yet."""
+        return self._route_id_pending
+
+    @property
+    def camera_slot_changed_at(self) -> float | None:
+        """Return the monotonic time of the last camera-slot change."""
+        return self._camera_slot_mono
+
+    def camera_labels(self) -> dict[str, str]:
+        """Return the user-facing label for each camera slot (from options)."""
+        return {
+            "cam1": self.config_entry.options.get(CONF_CAMERA_LABEL_1) or DEFAULT_CAMERA_LABEL_1,
+            "cam2": self.config_entry.options.get(CONF_CAMERA_LABEL_2) or DEFAULT_CAMERA_LABEL_2,
+        }
+
+    def slot_for_label(self, label: str) -> str | None:
+        """Return the camera slot whose user label matches, or None."""
+        for slot, slot_label in self.camera_labels().items():
+            if slot_label == label:
+                return slot
+        return None
+
+    def _on_video_ssrc(self, ssrc: int) -> None:
+        """Track which camera is streaming from the video RTP SSRC.
+
+        Called by the active session's RtpReceiver whenever the video SSRC
+        changes (including the first video packet of a session). The panel
+        re-arms its encoder per call, so SSRCs are unique per session and
+        cannot identify a physical panel; they only anchor the session to a
+        slot. The real entrance comes from the frame fingerprint
+        (_identify_route), which runs before this hook: while it is pending
+        the slot is left alone rather than guessed.
+        """
+        if self._route_id_pending:
+            # First frame's fingerprint decides — do not overwrite the real
+            # route with the SSRC alternation in the meantime.
+            self._camera_ssrc = ssrc
+            return
+        known = self._camera_slots.get(ssrc)
+        if known is not None:
+            new_slot = known
+        elif self._camera_expectation is not None:
+            new_slot = self._camera_expectation
+        else:
+            new_slot = _assign_camera_slot(self._camera_slots, self._active_camera_slot, ssrc)
+        self._camera_expectation = None
+        self._camera_ssrc = ssrc
+        if new_slot != self._active_camera_slot:
+            self._camera_slots[ssrc] = new_slot
+            self._set_active_slot(new_slot, source=f"ssrc 0x{ssrc:08X}")
+        elif ssrc not in self._camera_slots:
+            self._camera_slots[ssrc] = new_slot
+
+    def _set_active_slot(self, slot: str, *, source: str) -> None:
+        """Publish a camera slot change to the entities and persist the route."""
+        self._active_camera_slot = slot
+        self._camera_slot_mono = time.monotonic()
+        _LOGGER.info("Camera selector: active camera is now %s (%s)", slot, source)
+        self.config_entry.async_create_background_task(
+            self.hass,
+            self._notify_video_state_change(),
+            "comelit-camera-slot-change",
+        )
+
+    def _begin_route_identification(self, *, skip_samples: int = 2) -> None:
+        """Let the next session's decoded frames decide the active slot.
+
+        ``skip_samples`` discards the first frames of the session. The panel
+        moves the selector relay during call setup (field-measured
+        2026-11-27: the first decoded frame arrives on the *old* entrance and
+        the switch is visible ~1 s later), so fingerprinting the first frames
+        would learn/confirm the wrong door. The default discards the first two
+        callbacks (~2 s at one sample per second), which lands after the
+        switch; the confirmation logic then requires an agreeing second
+        sample before accepting a measured match.
+        """
+        self._route_id_pending = True
+        self._route_id_done = False
+        self._route_id_attempts = 0
+        self._route_id_candidate = None
+        self._route_id_skip = skip_samples
+        self._route_confidence = "unknown"
+        # A session that is already running may have spent its per-session
+        # sample budget on an earlier round; give the new round a full one.
+        session = self._video_session
+        if session is not None and session.rtp_receiver is not None:
+            session.rtp_receiver.reset_frame_callback_budget()
+
+    def _on_video_frame(self, sample: int) -> None:
+        """Fingerprint callback: identify the entrance from the next frame."""
+        if self._route_id_done:
+            return
+        if self._route_id_skip > 0:
+            self._route_id_skip -= 1
+            _LOGGER.debug(
+                "Entrance route: discarding a settling frame after the switch"
+            )
+            return
+        self._route_id_done = True
+        self.config_entry.async_create_background_task(
+            self.hass,
+            self._identify_route(sample),
+            "comelit-route-identify",
+        )
+
+    async def async_wait_for_route(self, timeout: float | None = None) -> str:
+        """Wait (bounded) for the active entrance to be identified.
+
+        Returns the decision confidence: "measured", "learned", "bootstrap",
+        "fallback", "unknown" or "timeout". Entities use it before acting on
+        the slot, so a stale route never drives a switch or a door strike.
+        """
+        return await self._wait_for_route_identification(timeout)
+
+    async def _wait_for_route_identification(
+        self, timeout: float | None = None
+    ) -> str:
+        """Wait until the session's first frame has been identified.
+
+        Returns the decision confidence ("measured", "learned", "bootstrap",
+        "fallback", "unknown") or "timeout" when no frame was fingerprinted
+        within ``timeout`` seconds (module default when omitted).
+        """
+        if timeout is None:
+            timeout = CAMERA_SWITCH_TIMEOUT
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if not self._route_id_pending:
+                return self._route_confidence
+            await asyncio.sleep(CAMERA_WAIT_POLL)
+        _LOGGER.warning("Entrance route: no identifiable frame within %.0fs", timeout)
+        return "timeout"
+
+    async def _identify_route(self, sample: int) -> None:
+        """Assign the active slot from a frame fingerprint.
+
+        Order of confidence: a reference match wins ("measured"); with no
+        references the current display is learned as the first one
+        ("bootstrap"); with exactly one reference a clearly different view is
+        the other entrance and is learned ("learned"). An inconclusive frame
+        is retried with the next one; when the budget runs out the armed
+        expectation is kept ("fallback") or nothing is claimed ("unknown") —
+        a wrong slot would strike the wrong door.
+        """
+        await self._ensure_route_store_loaded()
+        self._route_id_attempts += 1
+        references: dict[str, int | list[int]] = {
+            slot: [reference, *self._route_extra_refs.get(slot, [])]
+            for slot, reference in self._route_refs.items()
+        }
+        slot, distance = identify(sample, references)
+        _LOGGER.debug(
+            "Entrance route: frame %d hash=0x%016X best=%s distance=%s",
+            self._route_id_attempts,
+            sample,
+            slot,
+            distance,
+        )
+        confidence = "measured"
+        if slot is None and not self._route_refs:
+            bootstrap = self._active_camera_slot or "cam1"
+            self._route_refs[bootstrap] = sample
+            slot = bootstrap
+            distance = 0
+            confidence = "bootstrap"
+            _LOGGER.info(
+                "Entrance route: learned the first reference for %s — "
+                "use comelit_man.calibrate_camera if the label is wrong",
+                bootstrap,
+            )
+        elif slot is None and len(self._route_refs) == 1:
+            known_slot, known_ref = next(iter(self._route_refs.items()))
+            known_refs = [known_ref, *self._route_extra_refs.get(known_slot, [])]
+            known_distance = min(hamming(sample, reference) for reference in known_refs)
+            if known_distance >= LEARN_DISTANCE:
+                missing = "cam2" if known_slot == "cam1" else "cam1"
+                self._route_refs[missing] = sample
+                slot = missing
+                distance = known_distance
+                confidence = "learned"
+                _LOGGER.info(
+                    "Entrance route: learned the second reference for %s "
+                    "(distance %d from %s)",
+                    missing,
+                    distance,
+                    known_slot,
+                )
+        if slot is None:
+            if self._route_id_attempts < ROUTE_ID_MAX_ATTEMPTS:
+                # Usually a corrupt frame right after the relay settled —
+                # let the next decoded frame try again.
+                self._route_id_done = False
+                _LOGGER.debug(
+                    "Entrance route: frame %d inconclusive (best distance %s)",
+                    self._route_id_attempts,
+                    distance,
+                )
+                return
+            fallback = self._camera_expectation
+            self._camera_expectation = None
+            if fallback is not None:
+                self._set_active_slot(fallback, source="expectation fallback")
+            confidence = "fallback" if fallback is not None else "unknown"
+            _LOGGER.warning(
+                "Entrance route: could not identify the streaming panel "
+                "after %d frames (best distance %s) — %s",
+                self._route_id_attempts,
+                distance,
+                f"assuming {fallback}" if fallback else "route unknown",
+            )
+        else:
+            if confidence == "measured" and self._route_id_candidate != slot:
+                # First sighting of this slot. A single frame is not enough:
+                # right after a switch the panel can still deliver frames from
+                # the previous entrance, which would confirm the wrong door.
+                self._route_id_candidate = slot
+                if self._route_id_attempts < ROUTE_ID_MAX_ATTEMPTS:
+                    self._route_id_done = False
+                    _LOGGER.debug(
+                        "Entrance route: frame %d tentative %s (distance %s), "
+                        "waiting for an agreeing sample",
+                        self._route_id_attempts,
+                        slot,
+                        distance,
+                    )
+                    return
+            self._route_id_candidate = None
+            self._camera_expectation = None
+            if confidence == "measured":
+                # Same entrance under different light (day vs IR/night) is a
+                # new reference, not a new slot: keep it so the next session
+                # at this time of day identifies instead of failing.
+                self._remember_view(slot, sample, distance)
+            if slot != self._active_camera_slot:
+                self._set_active_slot(
+                    slot, source=f"identified ({confidence}, distance {distance})"
+                )
+            else:
+                _LOGGER.debug(
+                    "Entrance route: confirmed %s (%s, distance %s)",
+                    slot,
+                    confidence,
+                    distance,
+                )
+            if self._camera_ssrc is not None:
+                self._camera_slots[self._camera_ssrc] = slot
+        self._route_confidence = confidence
+        self._route_id_pending = False
+        await self._save_route_state()
+
+    def _remember_view(self, slot: str, sample: int, distance: int | None) -> None:
+        """Keep a distinct view (day vs IR/night) of an identified slot."""
+        if distance is None or distance < ROUTE_REF_APPEND_MIN:
+            return
+        existing = [self._route_refs.get(slot), *self._route_extra_refs.get(slot, [])]
+        if any(
+            reference is not None
+            and hamming(sample, reference) <= ROUTE_REF_DUPLICATE_DISTANCE
+            for reference in existing
+        ):
+            return
+        extras = self._route_extra_refs.setdefault(slot, [])
+        extras.append(sample)
+        del extras[:-ROUTE_EXTRA_REF_MAX]
+        _LOGGER.debug(
+            "Entrance route: stored an extra %s reference (distance %s)",
+            slot,
+            distance,
+        )
+
+    async def async_calibrate_camera(self, label: str) -> None:
+        """Store the live view as the reference for a camera slot.
+
+        Use it after relabeling the entrances, after a panel power cut, or
+        when the automatic first-sight learning picked the wrong slot.
+        """
+        slot = self.slot_for_label(label)
+        if slot is None:
+            raise RuntimeError(f"Unknown entrance label: {label!r}")
+        session = self._video_session
+        if session is None or not session.active or session.rtp_receiver is None:
+            raise RuntimeError("No active video session — start the camera first")
+        jpeg = session.rtp_receiver.latest_frame
+        if not jpeg:
+            raise RuntimeError("No decoded frame yet — try again in a second")
+        sample = await self.hass.async_add_executor_job(fingerprint, jpeg)
+        if sample is None:
+            raise RuntimeError("Could not read the current frame")
+        await self._ensure_route_store_loaded()
+        if slot not in self._route_refs:
+            self._route_refs[slot] = sample
+        else:
+            extras = self._route_extra_refs.setdefault(slot, [])
+            if sample != self._route_refs[slot] and sample not in extras:
+                # Keep the existing reference: an explicit calibration adds
+                # the view being shown (typically the night one) instead of
+                # discarding the previous one.
+                extras.append(sample)
+                del extras[:-ROUTE_EXTRA_REF_MAX]
+        self._route_id_pending = False
+        self._route_id_done = True
+        self._route_confidence = "measured"
+        self._set_active_slot(slot, source="calibrated from the live frame")
+        await self._save_route_state()
+        _LOGGER.info("Entrance route: calibrated %s (%s)", slot, label)
+
+    async def _ensure_route_store_loaded(self) -> None:
+        """Restore the last known route and the reference fingerprints."""
+        if self._route_store_loaded:
+            return
+        self._route_store_loaded = True
+        try:
+            data = await self._route_store.async_load()
+        except Exception:
+            _LOGGER.debug("Could not load the entrance route state", exc_info=True)
+            return
+        if not data:
+            return
+        slot = data.get("slot")
+        if slot in ROUTE_SLOTS:
+            self._active_camera_slot = slot
+        refs = data.get("refs") or {}
+        # Filter out degenerate hashes (all-zero, uniform frames) that would
+        # incorrectly identify a dark camera as a specific entrance.
+        self._route_refs = {
+            key: int(value)
+            for key, value in refs.items()
+            if key in ROUTE_SLOTS and isinstance(value, int | float) and is_usable_hash(int(value))
+        }
+        extra = data.get("extra_refs") or {}
+        self._route_extra_refs = {
+            key: [int(item) for item in value if is_usable_hash(int(item))]
+            for key, value in extra.items()
+            if key in ROUTE_SLOTS and isinstance(value, list)
+        }
+        _LOGGER.debug(
+            "Entrance route restored: slot=%s, references=%s, extra=%s",
+            self._active_camera_slot,
+            sorted(self._route_refs),
+            {slot: len(items) for slot, items in self._route_extra_refs.items()},
+        )
+
+    async def _save_route_state(self) -> None:
+        """Persist the route and references so a restart does not guess."""
+        try:
+            await self._route_store.async_save(
+                {
+                    "slot": self._active_camera_slot,
+                    "refs": dict(self._route_refs),
+                    "extra_refs": {
+                        slot: list(items)
+                        for slot, items in self._route_extra_refs.items()
+                    },
+                }
+            )
+        except Exception:
+            _LOGGER.debug("Could not persist the entrance route state", exc_info=True)
+
+    def _arm_outbound_camera_expectation(self) -> None:
+        """Prepare route identification for an outbound (non-toggle) start.
+
+        The relay position is not deterministic from the client side: a plain
+        call from idle sometimes advances it and sometimes does not
+        (field-measured 2026-11-27), independent of how long the panel was
+        idle. The first usable decoded frames therefore decide the slot; the
+        armed expectation (last known route) is only the fallback when
+        identification fails, and callers that must strike a door refuse on
+        that fallback.
+        """
+        if self._camera_expectation is None:
+            self._camera_expectation = self._active_camera_slot
+        self._begin_route_identification()
 
     async def _open_ctpp_channels(self, client: IconaBridgeClient, config: DeviceConfig) -> int:
         """Open CTPP + CSPB channels and run the full init handshake.
@@ -186,6 +706,30 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
         )
         return ts
 
+    def _apply_config_overrides(self, config: DeviceConfig) -> None:
+        """Apply the options that override values reported by the panel.
+
+        ``apt_subaddress`` is the only one: the panel reports the indoor
+        unit's subaddress (4 on the field install), which never advances the
+        entrance selector. The mobile-app identity (1) does, so the user can
+        switch without patching the integration.
+        """
+        raw = self.config_entry.options.get(CONF_APT_SUBADDRESS)
+        if raw in (None, ""):
+            return
+        try:
+            sub = int(raw)
+        except (TypeError, ValueError):
+            _LOGGER.warning("Ignoring invalid subaddress option: %r", raw)
+            return
+        if sub != config.apt_subaddress:
+            _LOGGER.info(
+                "Subaddress override: %d (panel reports %d)",
+                sub,
+                config.apt_subaddress,
+            )
+        config.apt_subaddress = sub
+
     async def async_setup(self) -> None:
         """Connect, authenticate, fetch config, and register for push."""
         client = IconaBridgeClient(self.host, self.port)
@@ -193,6 +737,7 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
         try:
             await authenticate(client, self.token)
             self._config = await get_device_config(client)
+            self._apply_config_overrides(self._config)
             await register_push(client, self._config, self._on_push_event)
         except Exception:
             await client.disconnect()
@@ -200,6 +745,11 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
 
         self._client = client
         client.set_disconnect_callback(self._on_client_disconnect)
+
+        # Restore the last known relay position and frame references before
+        # any session arms its expectation, so a plain start does not assume
+        # cam1 and mislabel the display after a restart.
+        await self._ensure_route_store_loaded()
 
         # Start VIP event listener for doorbell ring detection, unless disabled.
         # The PUSH channel is one-shot FCM registration; actual call events
@@ -275,6 +825,7 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
             await client.connect()
             await authenticate(client, self.token)
             self._config = await get_device_config(client)
+            self._apply_config_overrides(self._config)
             await register_push(client, self._config, self._on_push_event)
         except Exception:
             # Clean up the new client if setup fails partway through
@@ -473,6 +1024,12 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
                     await self._vip_listener.stop_task()
                 self._vip_listener = None
 
+            # Outbound start: the panel answers a fresh call on its natural
+            # camera (cam1). Arm the route expectation BEFORE session.start()
+            # because the readiness gate awaits the first video NAL, so the
+            # SSRC hook fires inside it.
+            self._arm_outbound_camera_expectation()
+
             t0 = time.monotonic()
             _LOGGER.info("Video session starting (CTPP setup)")
             session = VideoCallSession(
@@ -507,6 +1064,14 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
                 if self._rtsp_server and session.rtp_receiver:
                     session.rtp_receiver.attach_backchannel_queue(self._rtsp_server.backchannel_queue)
                 self._video_session = session
+                if session.rtp_receiver is not None:
+                    # The readiness gate awaited the first video NAL, so the
+                    # SSRC is already known — seed the slot tracking now and
+                    # keep the hook for mid-session changes.
+                    session.rtp_receiver.on_video_ssrc = self._on_video_ssrc
+                    session.rtp_receiver.on_video_frame = self._on_video_frame
+                    if session.rtp_receiver.video_ssrc is not None:
+                        self._on_video_ssrc(session.rtp_receiver.video_ssrc)
                 self._video_ready_event.set()
                 # Unblock PLAY handlers that have been waiting inside the RTSP
                 # server for video to actually flow.  Any stream_worker that

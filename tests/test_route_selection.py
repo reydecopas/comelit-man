@@ -1,0 +1,322 @@
+"""Tests for entrance/camera route identification in the coordinator.
+
+These cover the read-only half of the selector work: mapping the video SSRC
+to a slot and identifying the routed entrance from a decoded-frame dHash.
+The selector-moving half (toggle / open_entrance) is added separately.
+"""
+
+from __future__ import annotations
+
+from unittest.mock import AsyncMock, MagicMock
+
+from custom_components.comelit_man.coordinator import (
+    ROUTE_ID_MAX_ATTEMPTS,
+    ComelitLocalCoordinator,
+    _assign_camera_slot,
+)
+
+
+def _close_coro(_hass, coro, _name):
+    """Consume the coroutine handed to the fake background-task scheduler."""
+    coro.close()
+
+
+def _make_route_coordinator() -> ComelitLocalCoordinator:
+    """Coordinator preconfigured for camera-slot tracking tests."""
+    coordinator = ComelitLocalCoordinator.__new__(ComelitLocalCoordinator)
+    coordinator.hass = MagicMock()
+    coordinator.host = "127.0.0.1"
+    coordinator.port = 64100
+    coordinator.token = "fake_token"
+    coordinator.device_name = "Comelit Intercom"
+    config_entry = MagicMock()
+    config_entry.options = {"enable_notifications": True}
+    config_entry.async_create_background_task.side_effect = _close_coro
+    coordinator.config_entry = config_entry
+    coordinator._config = MagicMock()
+    coordinator._video_session = None
+
+    coordinator._camera_slots = {}
+    coordinator._camera_ssrc = None
+    coordinator._active_camera_slot = None
+    coordinator._camera_slot_mono = None
+    coordinator._camera_expectation = None
+
+    coordinator._route_refs = {}
+    coordinator._route_extra_refs = {}
+    coordinator._route_store_loaded = True
+    coordinator._route_store = MagicMock()
+    coordinator._route_store.async_save = AsyncMock()
+    coordinator._route_id_pending = False
+    coordinator._route_id_done = False
+    coordinator._route_id_attempts = 0
+    coordinator._route_id_candidate = None
+    coordinator._route_id_skip = 0
+    coordinator._route_confidence = "unknown"
+
+    coordinator._notify_video_state_change = AsyncMock()
+    return coordinator
+
+
+class TestAssignCameraSlot:
+    def test_first_ssrc_takes_cam1(self):
+        assert _assign_camera_slot({}, None, 0x11111111) == "cam1"
+
+    def test_known_ssrc_keeps_slot(self):
+        seen = {0x11111111: "cam2"}
+        assert _assign_camera_slot(seen, "cam2", 0x11111111) == "cam2"
+
+    def test_unseen_ssrc_takes_opposite_of_active(self):
+        seen = {0x11111111: "cam1"}
+        assert _assign_camera_slot(seen, "cam1", 0x22222222) == "cam2"
+        seen2 = {0x22222222: "cam2"}
+        assert _assign_camera_slot(seen2, "cam2", 0x11111111) == "cam1"
+
+    def test_unseen_ssrc_without_active_uses_unused_slot(self):
+        seen = {0x11111111: "cam2"}
+        assert _assign_camera_slot(seen, None, 0x33333333) == "cam1"
+
+
+class TestOnVideoSsrc:
+    def test_first_ssrc_sets_cam1_and_fires_task(self):
+        coord = _make_route_coordinator()
+        coord._on_video_ssrc(0x11111111)
+        assert coord._active_camera_slot == "cam1"
+        assert coord._camera_ssrc == 0x11111111
+        assert coord._camera_slots == {0x11111111: "cam1"}
+
+    async def test_alternating_ssrcs_swap_slots(self):
+        coord = _make_route_coordinator()
+        coord._on_video_ssrc(0x11111111)
+        coord._on_video_ssrc(0x22222222)
+        assert coord._active_camera_slot == "cam2"
+        assert coord._camera_slots[0x22222222] == "cam2"
+        # Same SSRC again → the camera is known, no reassignment.
+        coord._on_video_ssrc(0x11111111)
+        assert coord._active_camera_slot == "cam1"
+
+    async def test_expectation_anchors_first_unseen_ssrc(self):
+        """Outbound starts answer on cam1 — the expectation anchors the slot."""
+        coord = _make_route_coordinator()
+        coord._active_camera_slot = "cam2"  # stale display from a previous session
+        coord._camera_expectation = "cam1"
+        coord._on_video_ssrc(0x44444444)
+        assert coord._active_camera_slot == "cam1"
+        assert coord._camera_slots[0x44444444] == "cam1"
+        # Consumed on first use — a later SSRC falls back to the rules.
+        assert coord._camera_expectation is None
+
+    async def test_expectation_advance_anchors_cam2(self):
+        """A toggle made while the previous call is held expects the advance."""
+        coord = _make_route_coordinator()
+        coord._active_camera_slot = "cam1"
+        coord._camera_expectation = "cam2"
+        coord._on_video_ssrc(0x55555555)
+        assert coord._active_camera_slot == "cam2"
+
+    def test_known_ssrc_overrides_expectation(self):
+        coord = _make_route_coordinator()
+        coord._camera_slots[0x11111111] = "cam1"
+        coord._camera_expectation = "cam2"
+        coord._on_video_ssrc(0x11111111)
+        assert coord._active_camera_slot == "cam1"
+        # Consumed even when the map answered first.
+        assert coord._camera_expectation is None
+
+    def test_same_ssrc_does_not_fire_state_change(self):
+        coord = _make_route_coordinator()
+        coord._on_video_ssrc(0x11111111)
+        fired = []
+
+        async def fake_notify():
+            fired.append(True)
+
+        coord._notify_video_state_change = fake_notify
+        coord._on_video_ssrc(0x11111111)  # same SSRC → no change
+        assert not fired
+
+    def test_changed_slot_schedules_state_notification(self):
+        coord = _make_route_coordinator()
+        calls = []
+
+        def fake_task(_hass, coro, name):
+            calls.append(name)
+            coro.close()
+
+        coord.config_entry.async_create_background_task.side_effect = fake_task
+        coord._on_video_ssrc(0x11111111)
+        assert calls == ["comelit-camera-slot-change"]
+
+
+class TestOutboundCameraAnchor:
+    async def test_anchor_keeps_the_known_route(self):
+        """A fresh call does not reset the relay, so the display must not jump to cam1."""
+        coord = _make_route_coordinator()
+        coord._active_camera_slot = "cam2"
+        coord._arm_outbound_camera_expectation()
+        assert coord._active_camera_slot == "cam2"
+        assert coord._camera_expectation == "cam2"
+        assert coord._route_id_pending is True
+        assert coord._route_id_done is False
+
+    async def test_anchor_keeps_existing_expectation(self):
+        """The toggle path armed an advance — a plain start must not clobber it."""
+        coord = _make_route_coordinator()
+        coord._camera_expectation = "cam2"
+        coord._arm_outbound_camera_expectation()
+        assert coord._camera_expectation == "cam2"
+
+    async def test_pending_identification_blocks_the_ssrc_guess(self):
+        """While the first frame is pending, the SSRC must not overwrite the route."""
+        coord = _make_route_coordinator()
+        coord._active_camera_slot = "cam2"
+        coord._arm_outbound_camera_expectation()
+        coord._on_video_ssrc(0x12345678)
+        assert coord._active_camera_slot == "cam2"
+        assert coord._camera_ssrc == 0x12345678
+
+
+class TestRouteIdentification:
+    async def test_first_frame_bootstraps_the_reference(self):
+        coord = _make_route_coordinator()
+        coord._active_camera_slot = "cam1"
+        coord._route_id_pending = True
+
+        await coord._identify_route(0xDEADBEEF)
+
+        assert coord._route_refs == {"cam1": 0xDEADBEEF}
+        assert coord._route_id_pending is False
+
+    async def test_matching_reference_moves_the_slot(self):
+        coord = _make_route_coordinator()
+        coord._active_camera_slot = "cam2"
+        coord._route_refs = {"cam1": 0x0000, "cam2": 0xFFFFFFFFFFFFFFFF}
+        coord._route_id_pending = True
+
+        # One frame is only tentative; the slot must not move on a single
+        # sample (after a switch the first frames can be the old entrance).
+        await coord._identify_route(0x0003)
+        assert coord._route_id_pending is True
+        await coord._identify_route(0x0003)
+
+        assert coord._active_camera_slot == "cam1"
+        assert coord._route_id_pending is False
+
+    async def test_unknown_second_view_is_learned(self):
+        coord = _make_route_coordinator()
+        coord._active_camera_slot = "cam1"
+        coord._route_refs = {"cam1": 0x0000}
+        coord._route_id_pending = True
+
+        await coord._identify_route(0xFFFFFFFFFFFFFFFF)
+
+        assert coord._route_refs["cam2"] == 0xFFFFFFFFFFFFFFFF
+        assert coord._active_camera_slot == "cam2"
+
+    async def test_switch_discards_settling_frames(self):
+        """Frames from the old entrance right after a switch must be ignored."""
+        coord = _make_route_coordinator()
+        coord._begin_route_identification(skip_samples=2)
+
+        coord._on_video_frame(0x0F0F0F0F0F0F0F0F)
+        coord._on_video_frame(0x0F0F0F0F0F0F0F0F)
+        coord.config_entry.async_create_background_task.assert_not_called()
+        assert coord._route_id_pending is True
+
+        coord._on_video_frame(0x0F0F0F0F0F0F0F0F)
+        coord.config_entry.async_create_background_task.assert_called_once()
+
+    def test_new_identification_resets_sample_budget(self):
+        """An already-running session must serve the new round fresh samples."""
+        coord = _make_route_coordinator()
+        receiver = MagicMock()
+        coord._video_session = MagicMock(rtp_receiver=receiver)
+
+        coord._begin_route_identification(skip_samples=2)
+
+        receiver.reset_frame_callback_budget.assert_called_once_with()
+
+    async def test_disagreeing_samples_do_not_move_the_slot(self):
+        """A tentative match followed by another slot keeps the route pending."""
+        coord = _make_route_coordinator()
+        coord._active_camera_slot = "cam2"
+        coord._route_refs = {"cam1": 0x0000, "cam2": 0xFFFFFFFFFFFFFFFF}
+        coord._route_id_pending = True
+
+        await coord._identify_route(0x0003)  # cam1, tentative
+        await coord._identify_route(0xFFFFFFFFFFFFFFFC)  # cam2, tentative
+
+        assert coord._active_camera_slot == "cam2"
+        assert coord._route_id_pending is True
+
+    async def test_ambiguous_view_is_retried(self):
+        """A single inconclusive frame must not decide — the next one tries again."""
+        coord = _make_route_coordinator()
+        coord._active_camera_slot = "cam2"
+        coord._route_refs = {"cam1": 0x0000, "cam2": 0xFFFFFFFFFFFFFFFF}
+        coord._route_id_pending = True
+
+        await coord._identify_route(0x0F0F0F0F0F0F0F0F)
+
+        assert coord._active_camera_slot == "cam2"
+        assert coord._route_id_pending is True
+        assert coord._route_id_done is False
+        coord._route_store.async_save.assert_not_awaited()
+
+    async def test_ambiguous_view_keeps_the_route(self):
+        coord = _make_route_coordinator()
+        coord._active_camera_slot = "cam2"
+        coord._route_refs = {"cam1": 0x0000, "cam2": 0xFFFFFFFFFFFFFFFF}
+        coord._route_id_pending = True
+        coord._route_id_attempts = ROUTE_ID_MAX_ATTEMPTS - 1  # last allowed frame
+
+        await coord._identify_route(0x0F0F0F0F0F0F0F0F)
+
+        assert coord._active_camera_slot == "cam2"
+        assert coord._route_id_pending is False
+        assert coord._route_confidence == "unknown"
+
+    async def test_ambiguous_view_falls_back_to_the_armed_expectation(self):
+        coord = _make_route_coordinator()
+        coord._active_camera_slot = "cam1"
+        coord._camera_expectation = "cam2"
+        coord._route_refs = {"cam1": 0x0000, "cam2": 0xFFFFFFFFFFFFFFFF}
+        coord._route_id_pending = True
+        coord._route_id_attempts = ROUTE_ID_MAX_ATTEMPTS - 1  # last allowed frame
+
+        await coord._identify_route(0x0F0F0F0F0F0F0F0F)
+
+        assert coord._active_camera_slot == "cam2"
+        assert coord._camera_expectation is None
+        assert coord._route_confidence == "fallback"
+
+    async def test_confirmed_route_is_persisted(self):
+        coord = _make_route_coordinator()
+        coord._active_camera_slot = "cam1"
+        coord._route_refs = {"cam1": 0x0000, "cam2": 0xFFFFFFFFFFFFFFFF}
+        coord._route_id_pending = True
+
+        await coord._identify_route(0x0001)
+        await coord._identify_route(0x0001)
+
+        coord._route_store.async_save.assert_awaited_once()
+        saved = coord._route_store.async_save.await_args.args[0]
+        assert saved["slot"] == "cam1"
+        assert saved["refs"] == {"cam1": 0x0000, "cam2": 0xFFFFFFFFFFFFFFFF}
+
+
+class TestCameraLabels:
+    def test_labels_default(self):
+        coord = _make_route_coordinator()
+        assert coord.camera_labels() == {"cam1": "Camera 1", "cam2": "Camera 2"}
+
+    def test_labels_from_options(self):
+        coord = _make_route_coordinator()
+        coord.config_entry.options = {
+            "enable_notifications": True,
+            "camera_1_label": "Urbanización",
+            "camera_2_label": "Casa",
+        }
+        assert coord.camera_labels() == {"cam1": "Urbanización", "cam2": "Casa"}
+        assert coord.slot_for_label("Casa") == "cam2"
+        assert coord.slot_for_label("unknown") is None

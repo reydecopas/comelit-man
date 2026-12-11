@@ -15,10 +15,18 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
 from .protocol import HEADER_SIZE, ICONA_BRIDGE_PORT
+from .route_identifier import fingerprint
 
 _LOGGER = logging.getLogger(__name__)
 
 _MAX_CONSECUTIVE_ERRORS = 5
+
+# Entrance route identification: the coordinator fingerprints one of the first
+# decoded frames to learn which physical panel is routed. Samples are rate
+# limited (one per second) and the budget bounds the work per session so a
+# misbehaving decoder cannot feed the coordinator frames forever.
+_FRAME_CALLBACK_LIMIT = 16
+_FRAME_CALLBACK_INTERVAL = 1.0
 
 
 def _build_control_packet(control_req_id: int, udpm_token: int, seq: int) -> bytes:
@@ -124,6 +132,21 @@ class RtpReceiver:
         self.last_video_packet_at: float | None = None
         self.video_packet_count = 0
         self._frame_event = asyncio.Event()
+
+        # Video SSRC tracking (RTP header bytes 8-11 of video packets).
+        # The entrance panel alternates between two physical cameras across
+        # successive calls; each camera encodes with its own SSRC, so the
+        # SSRC anchors a session to a slot. Set by the coordinator to get
+        # notified when the value changes.
+        self.video_ssrc: int | None = None
+        self.on_video_ssrc: Callable[[int], None] | None = None
+
+        # Entrance route identification: the coordinator fingerprints one of
+        # the first decoded frames to learn which physical panel is routed.
+        # The hash is computed in the decoder's executor, never on the loop.
+        self.on_video_frame: Callable[[int], None] | None = None
+        self._frame_callback_budget = _FRAME_CALLBACK_LIMIT
+        self._last_frame_callback = 0.0
 
         self._running = False
         self._control_seq = 0
@@ -330,6 +353,20 @@ class RtpReceiver:
         """Number of outbound PCMA audio frames sent to the device."""
         return self._audio_sent_count
 
+    def set_control_ids(self, control_req_id: int, udpm_token: int) -> None:
+        """Point control keepalives at a new UDPM channel.
+
+        The official app opens a new UDPM channel when it advances a call to
+        the other door station; the media socket itself stays the same.
+        """
+        self._control_req_id = control_req_id
+        self._udpm_token = udpm_token
+        _LOGGER.debug(
+            "Control ids updated: req_id=0x%04X udpm_token=0x%04X",
+            control_req_id,
+            udpm_token,
+        )
+
     def set_media_req_id(self, media_req_id: int) -> None:
         """Set the media request ID once RTPC2 is opened."""
         self._media_req_id = media_req_id
@@ -449,6 +486,17 @@ class RtpReceiver:
         # we pass it through so downstream gets the device's native pacing
         # instead of our invented timeline.
         rtp_ts = struct.unpack_from("!I", rtp, 4)[0]
+
+        # Video SSRC (bytes 8-11, big-endian). The panel's two physical
+        # cameras stream with distinct SSRCs, so a change here means the
+        # entrance panel switched camera (selector relay advanced).
+        if len(rtp) >= 12:
+            ssrc = struct.unpack_from("!I", rtp, 8)[0]
+            if ssrc != self.video_ssrc:
+                self.video_ssrc = ssrc
+                if self.on_video_ssrc is not None:
+                    with contextlib.suppress(Exception):
+                        self.on_video_ssrc(ssrc)
 
         nal_data = rtp[12:]  # Skip 12-byte RTP header
         if not nal_data:
@@ -645,6 +693,23 @@ class RtpReceiver:
                             self.video_dimensions = (w, h)
                             self._latest_frame = jpeg_data
                             self._frame_event.set()
+                            if (
+                                self._frame_callback_budget > 0
+                                and self.on_video_frame is not None
+                                and (time.monotonic() - self._last_frame_callback) >= _FRAME_CALLBACK_INTERVAL
+                            ):
+                                self._last_frame_callback = time.monotonic()
+                                sample = await loop.run_in_executor(
+                                    None, fingerprint, jpeg_data
+                                )
+                                # Only a usable sample counts against the
+                                # budget: a black/covered frame is skipped by
+                                # the fingerprint and never reaches the
+                                # coordinator, so charging it would silently
+                                # starve the identification retries.
+                                if sample is not None:
+                                    self._frame_callback_budget -= 1
+                                    self.on_video_frame(sample)
                             if verbose and (frame_count <= 5 or frame_count % 50 == 0):
                                 _LOGGER.debug(
                                     "Frame %d: %dx%d (%d bytes JPEG), queue=%d",
@@ -776,3 +841,12 @@ class RtpReceiver:
     def latest_frame(self) -> bytes | None:
         """Return the most recent JPEG frame without waiting."""
         return self._latest_frame
+
+    def reset_frame_callback_budget(self) -> None:
+        """Give the route identification a fresh sample budget.
+
+        A session that is already running may have spent its budget on an
+        earlier identification round (for example a toggle reuses the same
+        receiver), so each new round starts with a full allowance.
+        """
+        self._frame_callback_budget = _FRAME_CALLBACK_LIMIT

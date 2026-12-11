@@ -6,6 +6,20 @@ MODEL = "6701W"
 
 CONF_HTTP_PORT = "http_port"
 CONF_ENABLE_NOTIFICATIONS = "enable_notifications"
+# User-facing labels for the entrance panel's two cameras. The panel routes
+# two physical cameras (and the door strike) through a selector relay that
+# advances on every new call; which camera shows which door depends on the
+# relay's position, so labels are left to the user to configure.
+CONF_CAMERA_LABEL_1 = "camera_1_label"
+CONF_CAMERA_LABEL_2 = "camera_2_label"
+DEFAULT_CAMERA_LABEL_1 = "Camera 1"
+DEFAULT_CAMERA_LABEL_2 = "Camera 2"
+
+# Optional override of the subaddress the panel reports for our apartment.
+# The panel's own value (4 on the field install) identifies the indoor unit
+# and never advances the entrance selector; the mobile-app identity (1) does.
+# Empty/absent keeps the panel value.
+CONF_APT_SUBADDRESS = "apt_subaddress"
 CONF_VIDEO_QUALITY = "video_quality"
 DEFAULT_VIDEO_QUALITY = "compatible"
 CONF_MICROPHONE_GAIN = "microphone_gain"

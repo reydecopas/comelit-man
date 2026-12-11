@@ -164,6 +164,23 @@ def _make_coordinator(*, with_client: bool = False) -> ComelitLocalCoordinator:
     coordinator._push_callbacks = {}
     coordinator._on_stop_video = {}
     coordinator._on_video_state_change = {}
+    coordinator._camera_slots = {}
+    coordinator._camera_ssrc = None
+    coordinator._active_camera_slot = "cam1"
+    coordinator._camera_slot_mono = None
+    coordinator._camera_expectation = None
+    coordinator._route_refs = {}
+    coordinator._route_extra_refs = {}
+    coordinator._route_store_loaded = True
+    coordinator._route_store = MagicMock()
+    coordinator._route_store.async_save = AsyncMock()
+    coordinator._route_id_pending = False
+    coordinator._route_id_done = False
+    coordinator._route_id_attempts = 0
+    coordinator._route_id_candidate = None
+    coordinator._route_id_skip = 0
+    coordinator._route_confidence = "unknown"
+    coordinator._last_video_stop_mono = 0.0
     coordinator._keepalive_task = None
     coordinator._connection_lost = False
     coordinator._ctpp_init_ts = 0
@@ -1505,6 +1522,38 @@ class TestHaManagedGo2rtc:
         got_session, url = get_go2rtc(MagicMock(data={DATA_GO2RTC: MagicMock(session=None)}), "fallback")
         assert got_session == "fallback"
         assert url == LEGACY_API_URL
+
+
+class TestApplyConfigOverrides:
+    def test_keeps_panel_subaddress_without_option(self):
+        coord = _make_coordinator()
+        config = _make_config()
+        config.apt_subaddress = 4
+
+        coord._apply_config_overrides(config)
+
+        assert config.apt_subaddress == 4
+
+    def test_overrides_subaddress_from_option(self):
+        coord = _make_coordinator()
+        coord.config_entry.options = {"apt_subaddress": "1"}
+        config = _make_config()
+        config.apt_subaddress = 4
+
+        coord._apply_config_overrides(config)
+
+        assert config.apt_subaddress == 1
+
+    @pytest.mark.parametrize("raw", ["", None, "nope"])
+    def test_ignores_empty_or_invalid_option(self, raw):
+        coord = _make_coordinator()
+        coord.config_entry.options = {"apt_subaddress": raw}
+        config = _make_config()
+        config.apt_subaddress = 4
+
+        coord._apply_config_overrides(config)
+
+        assert config.apt_subaddress == 4
 
 
 class TestInboundRingDedup:
