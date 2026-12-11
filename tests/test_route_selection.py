@@ -34,6 +34,7 @@ def _make_route_coordinator() -> ComelitLocalCoordinator:
     config_entry.async_create_background_task.side_effect = _close_coro
     coordinator.config_entry = config_entry
     coordinator._config = MagicMock()
+    coordinator._client = MagicMock()
     coordinator._video_session = None
 
     coordinator._camera_slots = {}
@@ -320,3 +321,130 @@ class TestCameraLabels:
         assert coord.camera_labels() == {"cam1": "Urbanización", "cam2": "Casa"}
         assert coord.slot_for_label("Casa") == "cam2"
         assert coord.slot_for_label("unknown") is None
+
+
+class TestToggleCameraSelection:
+    async def test_toggle_from_active_session_arms_the_advance(self):
+        coord = _make_route_coordinator()
+        coord._active_camera_slot = "cam1"
+        coord._video_session = MagicMock(active=True)
+        coord.async_stop_video = AsyncMock()
+        coord.async_start_video = AsyncMock()
+        coord._notify_video_state_change = AsyncMock()
+
+        slot = await coord.async_toggle_camera_selection()
+
+        assert slot == "cam1"
+        coord.async_stop_video.assert_awaited_once()
+        assert coord._camera_expectation == "cam2"
+        coord.async_start_video.assert_awaited_once()
+        kwargs = coord.async_start_video.await_args.kwargs
+        assert kwargs["force_restart"] is True
+        assert kwargs["by_user"] is True
+        assert kwargs["relay_settle"] == 5.5
+
+    async def test_toggle_from_idle_keeps_the_known_route(self):
+        coord = _make_route_coordinator()
+        coord._active_camera_slot = "cam2"
+        coord._video_session = None
+        coord.async_start_video = AsyncMock()
+
+        await coord.async_toggle_camera_selection()
+
+        assert coord._camera_expectation == "cam2"
+        coord.async_start_video.assert_awaited_once()
+
+
+class TestOpenEntrance:
+    def _doors_config(self):
+        config = MagicMock()
+        config.doors = [MagicMock(output_index=1, name="Portal")]
+        return config
+
+    async def test_refuses_when_view_is_inconclusive(self):
+        import pytest
+
+        coord = _make_route_coordinator()
+        coord._config = self._doors_config()
+        coord._active_camera_slot = "cam1"
+        coord.config_entry.options = {
+            "enable_notifications": True,
+            "camera_1_label": "Urbanización",
+            "camera_2_label": "Casa",
+        }
+        coord.async_start_video = AsyncMock()
+        coord._wait_for_route_identification = AsyncMock(return_value="unknown")
+        coord.async_open_door = AsyncMock()
+        coord.async_toggle_camera_selection = AsyncMock()
+
+        with pytest.raises(RuntimeError, match="Could not verify"):
+            await coord.async_open_entrance("Casa")
+
+        coord.async_open_door.assert_not_awaited()
+        coord.async_toggle_camera_selection.assert_not_awaited()
+
+    async def test_opens_when_route_is_already_verified(self):
+        coord = _make_route_coordinator()
+        coord._config = self._doors_config()
+        coord._active_camera_slot = "cam2"
+        coord.config_entry.options = {
+            "enable_notifications": True,
+            "camera_1_label": "Urbanización",
+            "camera_2_label": "Casa",
+        }
+        coord.async_start_video = AsyncMock()
+        coord._wait_for_route_identification = AsyncMock(return_value="measured")
+        coord.async_open_door = AsyncMock()
+        coord.async_toggle_camera_selection = AsyncMock()
+
+        await coord.async_open_entrance("Casa")
+
+        coord.async_toggle_camera_selection.assert_not_awaited()
+        coord.async_open_door.assert_awaited_once()
+        assert coord.async_open_door.await_args.args[0] is coord._config.doors[0]
+
+    async def test_advances_until_the_target_is_verified(self):
+        coord = _make_route_coordinator()
+        coord._config = self._doors_config()
+        coord._active_camera_slot = "cam1"
+        coord.config_entry.options = {
+            "enable_notifications": True,
+            "camera_1_label": "Urbanización",
+            "camera_2_label": "Casa",
+        }
+        coord.async_start_video = AsyncMock()
+        coord._wait_for_route_identification = AsyncMock(return_value="measured")
+        coord.async_open_door = AsyncMock()
+
+        async def toggle():
+            coord._active_camera_slot = "cam2"
+            return "cam2"
+
+        coord.async_toggle_camera_selection = AsyncMock(side_effect=toggle)
+
+        await coord.async_open_entrance("Casa")
+
+        coord.async_toggle_camera_selection.assert_awaited_once()
+        coord.async_open_door.assert_awaited_once()
+
+    async def test_gives_up_after_three_advances(self):
+        import pytest
+
+        coord = _make_route_coordinator()
+        coord._config = self._doors_config()
+        coord._active_camera_slot = "cam1"
+        coord.config_entry.options = {
+            "enable_notifications": True,
+            "camera_1_label": "Urbanización",
+            "camera_2_label": "Casa",
+        }
+        coord.async_start_video = AsyncMock()
+        coord._wait_for_route_identification = AsyncMock(return_value="measured")
+        coord.async_open_door = AsyncMock()
+        coord.async_toggle_camera_selection = AsyncMock(return_value="cam1")
+
+        with pytest.raises(RuntimeError, match="did not reach"):
+            await coord.async_open_entrance("Casa")
+
+        assert coord.async_toggle_camera_selection.await_count == 3
+        coord.async_open_door.assert_not_awaited()

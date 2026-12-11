@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import logging
 import time
 from datetime import timedelta
@@ -675,6 +676,46 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
             self._camera_expectation = self._active_camera_slot
         self._begin_route_identification()
 
+    async def async_toggle_camera_selection(self) -> str | None:
+        """Advance the entrance panel's camera/door routing by one step.
+
+        Panel model (field-measured 2026-11-26/27): a call placed on a panel
+        that has fully torn down (media stopped) usually advances the relay,
+        while re-calling 0.02 s or 0.35 s after RELEASE keeps the old entrance.
+        The panel is not fully deterministic — a call from idle can advance it
+        too, and a switch can land on a dead/noisy camera input — so the relay
+        position is never assumed: the new session's frames are fingerprinted
+        and callers must verify before striking a door.
+
+        Returns the active slot after the toggle ("cam1"/"cam2"), or None
+        if the new camera's SSRC hasn't been seen yet.
+        """
+        if not self._config:
+            raise RuntimeError("Not configured")
+        pre = self._active_camera_slot
+        had_session = self._video_session is not None and self._video_session.active
+        if self._video_session is not None:
+            await self.async_stop_video()
+        if had_session:
+            # A call placed on the settled panel flips the relay to the other
+            # entrance; this is only the fallback if identification fails.
+            self._camera_expectation = {"cam1": "cam2", "cam2": "cam1"}.get(pre)
+        else:
+            # From idle, keep the last known route and let the first frame
+            # decide; "cam1" is only the bootstrap when nothing is known yet.
+            self._camera_expectation = pre if pre in ("cam1", "cam2") else "cam1"
+        # The first frames after the call can still belong to the old
+        # entrance (the panel switches during call setup): skip them instead
+        # of learning the wrong door.
+        self._begin_route_identification(skip_samples=2)
+        await self.async_start_video(
+            auto_timeout=True,
+            by_user=True,
+            force_restart=True,
+            relay_settle=IMMEDIATE_RESWITCH_SETTLE,
+        )
+        return self._active_camera_slot
+
     async def _open_ctpp_channels(self, client: IconaBridgeClient, config: DeviceConfig) -> int:
         """Open CTPP + CSPB channels and run the full init handshake.
 
@@ -929,33 +970,145 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
         )
         await self._notify_video_state_change()
 
-    async def async_open_door(self, door: Door) -> None:
-        """Open a door.
+    async def async_open_entrance(
+        self, label: str, *, stop_after: bool = False, relay: int | None = None
+    ) -> None:
+        """Open the door routed to the entrance identified by a camera label.
 
-        Three paths depending on what CTPP channel is currently open:
+        v2 choreography — make sure the panel's physical selector relay routes
+        the requested camera/door pair before firing the door relay, so "abrir
+        urbanización" can never strike the wrong door:
 
-        1. Video active — send a single 0x1840/0x000D on the video CTPP channel
-           (PCAP-verified Android app behaviour; no new channel or 6-step sequence).
-        2. VIP listener has CTPP open (notifications ON, no video) — reuse it,
-           fire OPEN_DOOR + CONFIRM directly (~30ms, no init overhead).
-        3. No CTPP open (notifications OFF) — open a transient CTPP channel,
-           run full init, send commands, close channel.
+        1. Resolve ``label`` to a camera slot via the configured labels.
+        2. Ensure a video session is running and its first frame has been
+           fingerprinted; refuse to open when the view is inconclusive.
+        3. While the active slot differs from the target: advance the selector
+           (one stop + force-restart call = one relay click) and wait for the
+           new view to be identified. Bounded to 3 advances (two slots plus
+           margin) so a misbehaving panel cannot hammer the relay.
+        4. Fire the door relay: `async_open_door` ends the session first and
+           uses the OPEN + CONFIRM sequence (the in-call frames did not
+           actuate the relay in field tests; the physical relay keeps the
+           route when the call ends).
+        5. ``stop_after`` ends the session; by default it stays on (its own
+           120 s timeout applies) so you can keep watching the entrance.
         """
         if not self._config or not self._client:
             raise RuntimeError("Not connected")
-        if self._video_session and self._video_session.active:
-            our_addr = f"{self._config.apt_address}{self._config.apt_subaddress}"
-            entrance_addr = self._config.caller_address or our_addr
-            await self._video_session.async_open_door_on_ctpp(our_addr, entrance_addr, door.output_index)
-        else:
-            try:
-                await open_door(self.host, self.port, self.token, self._client, self._config, door)
-            except DoorOpenError as err:
-                if isinstance(err.__cause__, AuthenticationError):
-                    self.config_entry.async_start_reauth(self.hass)
-                raise
+        target = self.slot_for_label(label)
+        if target is None:
+            raise RuntimeError(f"Unknown entrance label: {label!r}")
 
-    async def async_start_video(self, auto_timeout: bool = True, by_user: bool = False) -> VideoCallSession:
+        session = self._video_session
+        if session is None or not session.active:
+            await self.async_start_video(auto_timeout=True, by_user=True)
+        confidence = await self._wait_for_route_identification()
+        if self._active_camera_slot is None:
+            raise RuntimeError(
+                "Camera did not start streaming — cannot determine the active entrance"
+            )
+        if confidence in ("unknown", "fallback", "timeout"):
+            raise RuntimeError(
+                "Could not verify which entrance is routed "
+                f"({confidence}) — not opening. Calibrate with "
+                "comelit_man.calibrate_camera or check the camera view."
+            )
+
+        for attempt in range(3):
+            if self._active_camera_slot == target:
+                break
+            _LOGGER.info(
+                "open_entrance: advancing selector towards %s (attempt %d, active=%s)",
+                label,
+                attempt + 1,
+                self._active_camera_slot,
+            )
+            await self.async_toggle_camera_selection()
+            confidence = await self._wait_for_route_identification()
+            if confidence in ("unknown", "fallback", "timeout"):
+                # The relay moved but the encoder came up on a dead/noisy
+                # input (field-seen 2026-11-27: the urbanización camera can
+                # take a while to warm up). Retry the advance instead of
+                # giving up: the loop bound is what keeps the relay from
+                # being hammered, and a strike still requires a verified view.
+                _LOGGER.warning(
+                    "open_entrance: switch %d produced no verifiable view "
+                    "(%s) — retrying",
+                    attempt + 1,
+                    confidence,
+                )
+                continue
+            if self._active_camera_slot == target:
+                break
+        else:
+            raise RuntimeError(
+                f"Selector did not reach {label!r} — active camera is "
+                f"{self._active_camera_slot} (last check: {confidence})"
+            )
+
+        doors = self._config.doors
+        if not doors:
+            raise RuntimeError("No doors configured on the panel")
+        door = doors[0]
+        if len(doors) > 1:
+            matches = [d for d in doors if label.lower() in (d.name or "").lower()]
+            if matches:
+                door = matches[0]
+            else:
+                _LOGGER.warning(
+                    "open_entrance: %d doors and none named %r — opening the first",
+                    len(doors),
+                    label,
+                )
+        if relay is None:
+            await self.async_open_door(door)
+        else:
+            await self.async_open_door(door, relay=relay)
+        _LOGGER.info(
+            "open_entrance: door relay fired for %r (camera %s, relay=%s)",
+            label,
+            target,
+            relay if relay is not None else door.output_index,
+        )
+
+        if stop_after:
+            await self.async_stop_video()
+
+    async def async_open_door(self, door: Door, *, relay: int | None = None) -> None:
+        """Open a door with the field-proven OPEN + CONFIRM strike.
+
+        The in-call frames (0x1840/0x000D and the mid-call OPEN_DOOR variants)
+        are not used: field tests on 2026-11-22 with an active session show the
+        panel answers/retransmits its own 0x1800 but the strike never fires at
+        either entrance, while the same sequence fires on every press with no
+        session. The selector relay is physical state, so ending the call first
+        does not move the route: the strike still targets the entrance that was
+        streaming.
+
+        ``relay`` overrides the door's output index in the strike frame
+        (field-test knob for the second entrance's relay).
+        """
+        if not self._config or not self._client:
+            raise RuntimeError("Not connected")
+        if relay is not None:
+            door = dataclasses.replace(door, output_index=relay)
+        if self._video_session and self._video_session.active:
+            _LOGGER.info("Door open requested with video active — ending the call before the strike")
+            await self.async_stop_video()
+        try:
+            await open_door(self.host, self.port, self.token, self._client, self._config, door)
+        except DoorOpenError as err:
+            if isinstance(err.__cause__, AuthenticationError):
+                self.config_entry.async_start_reauth(self.hass)
+            raise
+
+    async def async_start_video(
+        self,
+        auto_timeout: bool = True,
+        by_user: bool = False,
+        force_restart: bool = False,
+        relay_settle: float | None = None,
+    ) -> VideoCallSession:
         """Start a video call session.
 
         Wait for HA's current negotiation and reuse its active session. A
@@ -970,6 +1123,10 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
                      since stopped video (prevents a stale async_create_task
                      from overriding a user stop and causing an infinite
                      go2rtc reconnect loop).
+            force_restart: tear down an active session and start a new call
+                           (used by the camera selector toggle).
+            relay_settle: override the hardware settling cooldown before the
+                          new call (defaults to RELAY_SETTLE_COOLDOWN).
         """
         if not self._config:
             raise RuntimeError("Not configured")
@@ -1002,12 +1159,30 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
                     raise RuntimeError(f"Reconnect failed: {err}") from err
 
             existing = self._video_session
-            if existing is not None and existing.active is True and not self._video_stopped_by_user:
+            if (
+                not force_restart
+                and existing is not None
+                and existing.active is True
+                and not self._video_stopped_by_user
+            ):
                 _LOGGER.debug("Reusing active HA video session for another viewer")
                 return existing
 
             self._video_stopped_by_user = False
             await self._async_stop_video_locked()
+
+            # Enforce the hardware settling cooldown so the physical relay is
+            # not hammered and the panel has fully released the previous call
+            # before a new call_init (which is what advances the selector).
+            settle = RELAY_SETTLE_COOLDOWN if relay_settle is None else relay_settle
+            settle_elapsed = time.monotonic() - self._last_video_stop_mono
+            if settle_elapsed < settle:
+                wait_time = settle - settle_elapsed
+                _LOGGER.debug("Hardware relay settling cooldown: waiting %.2fs", wait_time)
+                await asyncio.sleep(wait_time)
+                if self._video_stopped_by_user:
+                    raise RuntimeError("Video start cancelled while waiting for the panel")
+
             reopen_delay = self._video_reopen_after - time.monotonic()
             if reopen_delay > 0:
                 _LOGGER.info("Waiting %.1fs before reopening manual-view audio", reopen_delay)
@@ -1521,6 +1696,10 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
                 _LOGGER.exception("Error in stop-video callback")
 
         await session.stop(reason="user stopped")
+        # Remember when the panel was last released so the next start can
+        # respect the hardware settling cooldown (the relay needs the call
+        # fully torn down before a new call advances it).
+        self._last_video_stop_mono = time.monotonic()
         if session.manual_audio_used is True:
             # Rapid reopen accepted signaling but yielded no audio on the
             # tested MT-6741W; the 20-second interval passed live validation.

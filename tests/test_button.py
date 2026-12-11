@@ -11,6 +11,7 @@ from custom_components.comelit_man.button import (
     ComelitDoorButton,
     ComelitStartVideoButton,
     ComelitStopVideoButton,
+    ComelitSwitchCameraButton,
 )
 from custom_components.comelit_man.exceptions import VideoCallError
 from custom_components.comelit_man.models import Door
@@ -191,12 +192,14 @@ class TestButtonSetupEntry:
         entry.entry_id = "entry_abc"
         added: list = []
         await async_setup_entry(MagicMock(), entry, lambda ents: added.extend(ents))
-        # 1 door button + start video + stop video + answer doorbell = 4
-        assert len(added) == 4
+        # 1 door button + start video + stop video + answer doorbell
+        # + switch camera = 5
+        assert len(added) == 5
         assert isinstance(added[0], ComelitDoorButton)
         assert isinstance(added[1], ComelitStartVideoButton)
         assert isinstance(added[2], ComelitStopVideoButton)
         assert isinstance(added[3], ComelitAnswerDoorbellButton)
+        assert isinstance(added[4], ComelitSwitchCameraButton)
 
     @pytest.mark.asyncio
     async def test_setup_entry_no_config_adds_nothing(self):

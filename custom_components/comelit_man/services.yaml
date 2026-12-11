@@ -22,3 +22,48 @@ set_microphone_gain:
               label: "+6 dB"
             - value: "2.51188643150958"
               label: "+8 dB"
+
+open_entrance:
+  name: Open entrance
+  description: Route the panel selector to a camera and open its door, verifying the live view first.
+  fields:
+    label:
+      name: Entrance label
+      required: true
+      example: "Urbanización"
+      selector:
+        text:
+    stop_after:
+      name: Stop video after opening
+      default: false
+      selector:
+        boolean:
+    relay:
+      name: Relay override
+      required: false
+      selector:
+        number:
+          min: 0
+          max: 15
+          mode: box
+    config_entry_id:
+      required: false
+      selector:
+        config_entry:
+          integration: comelit_man
+
+calibrate_camera:
+  name: Calibrate camera
+  description: Store the live view as the route reference for a camera slot.
+  fields:
+    label:
+      name: Entrance label
+      required: true
+      example: "Urbanización"
+      selector:
+        text:
+    config_entry_id:
+      required: false
+      selector:
+        config_entry:
+          integration: comelit_man

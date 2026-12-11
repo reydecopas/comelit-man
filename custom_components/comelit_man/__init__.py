@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import logging
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import homeassistant.helpers.config_validation as cv
+import voluptuous as vol
 from homeassistant.const import CONF_HOST, CONF_PORT, CONF_TOKEN, Platform
-from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.exceptions import (
+    ConfigEntryAuthFailed,
+    ConfigEntryNotReady,
+    HomeAssistantError,
+)
 
 from .const import DEFAULT_PORT, DOMAIN
 from .coordinator import ComelitLocalConfigEntry, ComelitLocalCoordinator
@@ -29,10 +35,72 @@ PLATFORMS = [
     Platform.EVENT,
     Platform.IMAGE,
     Platform.LOCK,
+    Platform.SELECT,
     Platform.SENSOR,
 ]
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+
+
+OPEN_ENTRANCE_SCHEMA = vol.Schema(
+    {
+        vol.Required("label"): cv.string,
+        vol.Optional("stop_after", default=False): cv.boolean,
+        vol.Optional("relay"): cv.positive_int,
+        vol.Optional("config_entry_id"): cv.string,
+    }
+)
+
+
+CALIBRATE_CAMERA_SCHEMA = vol.Schema(
+    {
+        vol.Required("label"): cv.string,
+        vol.Optional("config_entry_id"): cv.string,
+    }
+)
+
+
+def _service_target_entries(hass: HomeAssistant, entry_id: str | None) -> list:
+    """Return the loaded Comelit entries a service call should target."""
+    if entry_id:
+        entry = hass.config_entries.async_get_entry(entry_id)
+        if entry is None or getattr(entry, "runtime_data", None) is None:
+            raise HomeAssistantError(f"Unknown or unloaded Comelit entry: {entry_id}")
+        return [entry]
+    targets = [
+        e
+        for e in hass.config_entries.async_entries(DOMAIN)
+        if getattr(e, "runtime_data", None) is not None
+    ]
+    if len(targets) > 1:
+        raise HomeAssistantError(
+            "Several Comelit entries are loaded — pass config_entry_id"
+        )
+    if not targets:
+        raise HomeAssistantError("No loaded Comelit entries found")
+    return targets
+
+
+async def _async_handle_open_entrance(hass: HomeAssistant, call: ServiceCall) -> None:
+    """Route comelit_man.open_entrance to the coordinator (v2 chips / automations)."""
+    entry = _service_target_entries(hass, call.data.get("config_entry_id"))[0]
+    try:
+        await entry.runtime_data.async_open_entrance(
+            call.data["label"],
+            stop_after=call.data["stop_after"],
+            relay=call.data.get("relay"),
+        )
+    except RuntimeError as err:
+        raise HomeAssistantError(str(err)) from err
+
+
+async def _async_handle_calibrate_camera(hass: HomeAssistant, call: ServiceCall) -> None:
+    """Store the live view as the reference for an entrance camera slot."""
+    entry = _service_target_entries(hass, call.data.get("config_entry_id"))[0]
+    try:
+        await entry.runtime_data.async_calibrate_camera(call.data["label"])
+    except RuntimeError as err:
+        raise HomeAssistantError(str(err)) from err
 
 _CARD_URL = "/comelit_man/comelit-intercom-card.js"
 _CARD_PATH = str(Path(__file__).parent / "www" / "comelit-intercom-card.js")
@@ -96,6 +164,18 @@ async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
         await _register_static_path(hass, url, path)
         await _init_resource(hass, url, str(version))
         _LOGGER.info("Comelit card registered at %s", url)
+    hass.services.async_register(
+        DOMAIN,
+        "open_entrance",
+        partial(_async_handle_open_entrance, hass),
+        schema=OPEN_ENTRANCE_SCHEMA,
+    )
+    hass.services.async_register(
+        DOMAIN,
+        "calibrate_camera",
+        partial(_async_handle_calibrate_camera, hass),
+        schema=CALIBRATE_CAMERA_SCHEMA,
+    )
     return True
 
 

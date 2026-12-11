@@ -12,6 +12,9 @@
       },
       "answer_doorbell": {
         "name": "Answer Doorbell"
+      },
+      "switch_camera": {
+        "name": "Switch Camera/Door"
       }
     },
     "camera": {
@@ -48,6 +51,11 @@
       },
       "ring_count": {
         "name": "Ring count"
+      }
+    },
+    "select": {
+      "camera_selector": {
+        "name": "Entrance Camera"
       }
     }
   },

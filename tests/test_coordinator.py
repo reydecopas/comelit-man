@@ -81,7 +81,9 @@ async def test_manual_audio_reopen_waits_remaining_panel_release_interval():
         patch("custom_components.comelit_man.coordinator.VideoCallSession", return_value=new_session),
     ):
         await coord.async_start_video(by_user=True)
-    sleep.assert_awaited_once_with(15)
+    # First the relay settling cooldown (0.5 s left), then the manual-audio
+    # reopen interval (15 s left until 120).
+    assert [call.args[0] for call in sleep.await_args_list] == [0.5, 15]
     new_session.start.assert_awaited_once()
 
 
@@ -487,23 +489,27 @@ class TestCallbackRegistration:
 
 class TestAsyncOpenDoor:
     @pytest.mark.asyncio
-    async def test_uses_video_session_when_active(self):
-        """async_open_door delegates to video session when one is active."""
+    async def test_tears_down_video_before_the_strike(self):
+        """The proven strike needs no active call, so video is stopped first."""
         coord = _make_coordinator(with_client=True)
         door = MagicMock()
         door.output_index = 0
 
         session = MagicMock()
         session.active = True
-        session.async_open_door_on_ctpp = AsyncMock()
         coord._video_session = session
-        coord._config.apt_address = "SB000006"
-        coord._config.apt_subaddress = 1
-        coord._config.caller_address = None
+        coord.async_stop_video = AsyncMock()
 
-        await coord.async_open_door(door)
+        with patch(
+            "custom_components.comelit_man.coordinator.open_door",
+            new_callable=AsyncMock,
+        ) as mock_open_door:
+            await coord.async_open_door(door)
 
-        session.async_open_door_on_ctpp.assert_awaited_once()
+        coord.async_stop_video.assert_awaited_once()
+        mock_open_door.assert_awaited_once_with(
+            coord.host, coord.port, coord.token, coord._client, coord._config, door
+        )
 
     @pytest.mark.asyncio
     async def test_uses_open_door_when_no_video_session(self):
