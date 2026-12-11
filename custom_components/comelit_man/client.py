@@ -389,6 +389,15 @@ class IconaBridgeClient:
         if channel is not None and channel.is_open:
             await self._send(encode_media_end(channel.server_channel_id))
 
+    async def close_media_channel_obj(self, channel: Channel | None) -> None:
+        """Send END for a channel object that is no longer in the registry.
+
+        Used when a replacement channel takes over the same name (in-call
+        advance opens a new UDPM before the old one is closed).
+        """
+        if channel is not None and channel.is_open:
+            await self._send(encode_media_end(channel.server_channel_id))
+
     async def send_json(self, channel: Channel, msg: dict[str, Any]) -> dict[str, Any]:
         """Send a JSON message on a channel and wait for JSON response.
 

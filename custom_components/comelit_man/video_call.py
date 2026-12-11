@@ -24,10 +24,12 @@ from .protocol import (
     encode_call_ack,
     encode_call_end,
     encode_call_init,
+    encode_call_release,
     encode_call_response_ack,
     encode_door_open_during_video,
     encode_rtpc2_ready,
     encode_rtpc_link,
+    encode_stop_media_during_video,
     encode_video_config,
     encode_video_stop,
 )
@@ -136,6 +138,10 @@ class VideoCallSession:
         # Outbound ACKs advance this counter; inbound ACKs use the device transform.
         # Protected by _ctpp_lock so concurrent senders don't collide on the wire.
         self._call_counter: int = 0
+        # Channel ids of the media channels in use, so an in-call advance can
+        # stop the old media with exactly the ids the panel expects.
+        self._rtpc1_server_id: int = 0
+        self._media_req_id: int = 0
         self._ctpp_lock: asyncio.Lock = asyncio.Lock()
         # Inbound-only: device RTPC placeholder registered during start_inbound().
         # Kept until answer_inbound() waits for it to open.
@@ -476,6 +482,8 @@ class VideoCallSession:
             # In PCAP: RTPC2 server_channel_id=0x606E (= UDPM server_channel_id + 2).
             media_req_id = rtpc2.server_channel_id
             receiver.set_audio_req_id(rtpc1.server_channel_id)
+            self._rtpc1_server_id = rtpc1.server_channel_id
+            self._media_req_id = media_req_id
             _LOGGER.debug(
                 "RTPC channels: rtpc1=0x%04X, rtpc2(media)=0x%04X",
                 rtpc1.request_id,
@@ -623,6 +631,12 @@ class VideoCallSession:
     async def stop(self, reason: str = "user request") -> None:
         """Stop the video session and clean up."""
         _LOGGER.info("Stopping video call session (%s)", reason)
+        _LOGGER.debug(
+            "Hangup path: active=%s outbound_rtpc=%s inbound=%s",
+            self._active,
+            self._outbound_device_rtpc is not None,
+            self._inbound,
+        )
         try:
             if self._active and self._outbound_device_rtpc is not None:
                 async with asyncio.timeout(3):
@@ -712,12 +726,6 @@ class VideoCallSession:
             ctpp = client.get_channel("CTPP")
             if ctpp is None:
                 return
-            audio = client.get_channel("RTPC")
-            video = client.get_channel("RTPC2")
-            # The app closes these channels first, so the next UDPM open
-            # binds a new UDP socket instead of retaining the old mapping.
-            for name in ("RTPC", "RTPC2", "UDPM"):
-                await client.close_media_channel(name)
             our_addr = f"{self._config.apt_address}{self._config.apt_subaddress}"
             entrance = self._outbound_entrance
 
@@ -725,28 +733,31 @@ class VideoCallSession:
                 self._call_counter = (self._call_counter + _CTR_INCR_BYTE4) & 0xFFFFFFFF
                 return self._call_counter
 
-            packets = [encode_call_end(our_addr, entrance, next_counter())]
-            if audio is not None and video is not None:
-                packets.extend(
-                    [
-                        encode_rtpc_link(our_addr, entrance, audio.server_channel_id, next_counter(), refresh=True),
-                        encode_video_stop(our_addr, entrance, video.server_channel_id, next_counter()),
-                        encode_answer_peer(our_addr, entrance, next_counter(), renewal=True, extended=True),
-                    ]
-                )
+            # Proven teardown (field-measured 2026-11-26/27): RELEASE
+            # (0x1840/0x000E), stop-audio and stop-video, in that order.
+            # The panel only advances the camera/door selector on the next
+            # call_init when the previous call was released this way. The
+            # base 1.5.13 sequence (CALL_END + peer renewal) keeps the call
+            # state alive, so the relay never moves on the next call.
+            packets = [
+                encode_call_release(our_addr, entrance, next_counter()),
+                encode_stop_media_during_video(our_addr, entrance, next_counter(), video=False),
+                encode_stop_media_during_video(our_addr, entrance, next_counter(), video=True),
+            ]
             for packet in packets:
                 await client.send_binary(ctpp, packet)
                 # Each transition is acknowledged separately in the app
-                # capture. Sending all four at once races panel teardown.
+                # capture. Sending them all at once races panel teardown.
                 while True:
                     response = await client.read_response(ctpp)
                     if len(response) >= 8 and response[:2] in (b"\x00\x18", b"\x20\x18"):
                         break
-            if audio is not None and video is not None:
-                # The final 0x1820 follows the panel's RTPC END request.
-                # Wait for it before closing CTPP or starting a new call.
-                while response[:2] != b"\x20\x18":
-                    response = await client.read_response(ctpp)
+            # Close the media channels only after the release reached the
+            # panel, so it ends the call with its media still mapped and the
+            # next call binds a fresh UDP socket.
+            for name in ("RTPC", "RTPC2", "UDPM"):
+                await client.close_media_channel(name)
+            _LOGGER.info("Outbound call teardown sent (RELEASE + stop audio + stop video)")
 
     async def _cleanup(self) -> None:
         """Clean up all resources.

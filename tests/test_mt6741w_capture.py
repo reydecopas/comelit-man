@@ -11,7 +11,11 @@ import pytest
 
 from custom_components.comelit_man.channels import Channel, ChannelType
 from custom_components.comelit_man.client import IconaBridgeClient
-from custom_components.comelit_man.protocol import encode_answer_peer, encode_call_end, encode_media_end
+from custom_components.comelit_man.protocol import (
+    encode_answer_peer,
+    encode_call_release,
+    encode_media_end,
+)
 from custom_components.comelit_man.rtp_receiver import RtpReceiver, _build_control_packet
 from custom_components.comelit_man.video_call import VideoCallSession
 
@@ -133,7 +137,7 @@ async def test_closing_manual_view_hangs_up_without_blocking_cleanup(failure):
     client = MagicMock()
     client.send_binary = AsyncMock(side_effect=OSError if failure == "send" else None)
     client.close_media_channel = AsyncMock()
-    client.read_response = AsyncMock(side_effect=[b"\x00\x18" + bytes(6)] * 4 + [b"\x20\x18" + bytes(6)])
+    client.read_response = AsyncMock(side_effect=[b"\x00\x18" + bytes(6)] * 3)
     if failure == "missing_channel":
         client.get_channel.return_value = None
     config = MagicMock(apt_address="SB000006", apt_subaddress=1)
@@ -149,13 +153,15 @@ async def test_closing_manual_view_hangs_up_without_blocking_cleanup(failure):
     session._cleanup.assert_awaited_once()
     if failure != "missing_channel":
         packet = client.send_binary.call_args_list[0].args[1]
-        assert packet == encode_call_end("SB0000061", "SB100001", 0xDB00AE06)
+        assert packet == encode_call_release("SB0000061", "SB100001", 0xDB00AE06)
         assert packet[6:12] == b"\x00\x03\x00\x0e\x00\x00"
         if failure is None:
             sent = [call.args[1] for call in client.send_binary.call_args_list]
-            assert len(sent) == 4
-            assert sent[1][10:12] == b"\x98\x02"
-            assert sent[2][10:16] == b"\x94\x02\x00\x00\x00\x00"
-            assert sent[2][18:36] == bytes(18)
-            assert sent[3][:2] == b"\x60\x18"
-            assert sent[3][20:24] == bytes(4)
+            assert len(sent) == 3
+            assert sent[1][8:12] == b"\x00\x11\x98\x02"
+            assert sent[2][:2] == b"\x60\x18"
+            assert sent[2][8:12] == b"\x00\x11\x94\x02"
+            assert sent[2][20:24] == b"\xff\xff\xff\xff"
+            assert sent[2][24:34] == b"SB0000061\x00"
+            assert sent[2][34:44] == b"SB100001\x00\x00"
+            assert client.close_media_channel.await_count == 3
