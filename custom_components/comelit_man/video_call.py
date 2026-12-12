@@ -105,6 +105,7 @@ class VideoCallSession:
         video_quality: str = DEFAULT_VIDEO_QUALITY,
         registration_ack_ts: int = 0,
         on_ctpp_init: Callable[[int], None] | None = None,
+        on_media_reestablished: Callable[[], None] | None = None,
     ) -> None:
         if video_quality not in VIDEO_QUALITY_PROFILES:
             raise ValueError(f"Unknown video quality: {video_quality}")
@@ -112,6 +113,10 @@ class VideoCallSession:
         self._inbound = False
         self._registration_ack_ts = registration_ack_ts
         self._on_ctpp_init = on_ctpp_init
+        # Called after the panel ends the call and the session is renewed
+        # in place: the relay may have advanced, so the owner must
+        # fingerprint the new frames before trusting the old route.
+        self._on_media_reestablished = on_media_reestablished
         self._client = client
         self._config = config
         self._auto_timeout = auto_timeout
@@ -957,6 +962,12 @@ class VideoCallSession:
                 )
                 self._call_counter = call_counter
             _LOGGER.debug("CTPP monitor: re-established, lease renewed")
+            # The panel re-armed its encoder on the new call; the relay may
+            # have moved. Tell the owner so it fingerprints the new frames
+            # instead of trusting the SSRC or the previous route.
+            if self._on_media_reestablished is not None:
+                with contextlib.suppress(Exception):
+                    self._on_media_reestablished()
             return call_counter
         except Exception:
             _LOGGER.warning(

@@ -54,6 +54,7 @@ def _make_route_coordinator() -> ComelitLocalCoordinator:
     coordinator._route_id_candidate = None
     coordinator._route_id_skip = 0
     coordinator._route_confidence = "unknown"
+    coordinator._media_reestablished = False
 
     coordinator._notify_video_state_change = AsyncMock()
     return coordinator
@@ -147,6 +148,57 @@ class TestOnVideoSsrc:
         coord.config_entry.async_create_background_task.side_effect = fake_task
         coord._on_video_ssrc(0x11111111)
         assert calls == ["comelit-camera-slot-change"]
+
+
+class TestRenewalSsrc:
+    """A CALL_END renewal re-arms the encoder; the SSRC must not move the slot."""
+
+    def test_renewal_ssrc_does_not_flip_the_verified_slot(self):
+        coord = _make_route_coordinator()
+        coord._active_camera_slot = "cam1"
+        coord._route_confidence = "measured"
+        coord._camera_slots[0x11111111] = "cam1"
+        coord._on_video_ssrc(0x11111111)
+
+        coord._on_media_reestablished()
+        coord._on_video_ssrc(0x22222222)
+
+        assert coord._active_camera_slot == "cam1"
+        assert coord._camera_ssrc == 0x22222222
+        assert coord._route_id_pending is True
+
+    def test_renewal_new_ssrc_arms_identification_with_settling_skip(self):
+        coord = _make_route_coordinator()
+        coord._active_camera_slot = "cam2"
+        coord._route_confidence = "measured"
+        coord._on_media_reestablished()
+
+        coord._on_video_ssrc(0x33333333)
+
+        assert coord._route_id_skip == 2
+        assert coord._route_id_done is False
+        assert coord._media_reestablished is False
+
+    async def test_renewal_slot_moves_only_when_frames_agree(self):
+        coord = _make_route_coordinator()
+        coord._active_camera_slot = "cam1"
+        coord._route_confidence = "measured"
+        coord._route_refs = {"cam1": 0x0000, "cam2": 0xFFFFFFFFFFFFFFFF}
+        coord._on_media_reestablished()
+        coord._on_video_ssrc(0x44444444)
+
+        await coord._identify_route(0xFFFFFFFFFFFFFFFC)  # tentative cam2
+        assert coord._active_camera_slot == "cam1"
+        await coord._identify_route(0xFFFFFFFFFFFFFFFC)  # agreeing sample
+
+        assert coord._active_camera_slot == "cam2"
+        assert coord._camera_slots[0x44444444] == "cam2"
+
+    def test_begin_identification_clears_a_stale_renewal_flag(self):
+        coord = _make_route_coordinator()
+        coord._on_media_reestablished()
+        coord._begin_route_identification()
+        assert coord._media_reestablished is False
 
 
 class TestOutboundCameraAnchor:

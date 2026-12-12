@@ -259,6 +259,10 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
         # (first reference, trusting the panel's idle default), "fallback"
         # (armed expectation after an inconclusive frame) or "unknown".
         self._route_confidence: str = "unknown"
+        # Set when the panel ends the call and the session is renewed in
+        # place. The panel re-arms its encoder then, so the next SSRC change
+        # says nothing about the relay: the frames must decide again.
+        self._media_reestablished: bool = False
         self._last_video_stop_mono: float = 0.0  # hardware settling timestamp
 
     @property
@@ -335,11 +339,27 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
         slot. The real entrance comes from the frame fingerprint
         (_identify_route), which runs before this hook: while it is pending
         the slot is left alone rather than guessed.
+
+        After a CALL_END renewal the panel re-arms the encoder too. That new
+        SSRC is not a camera change (field-measured 2026-12-12: the selector
+        showed "Camera 2" while the frames were still cam1), so the route is
+        identified again from the new frames instead.
         """
         if self._route_id_pending:
             # First frame's fingerprint decides — do not overwrite the real
             # route with the SSRC alternation in the meantime.
             self._camera_ssrc = ssrc
+            return
+        if self._media_reestablished and ssrc != self._camera_ssrc:
+            # Same call, new encoder. Trust only the view: skip the settling
+            # frames and fingerprint the ones that follow.
+            self._media_reestablished = False
+            self._camera_ssrc = ssrc
+            _LOGGER.debug(
+                "Camera selector: new SSRC 0x%08X after a renewal — re-identifying the route",
+                ssrc,
+            )
+            self._begin_route_identification(skip_samples=2)
             return
         known = self._camera_slots.get(ssrc)
         if known is not None:
@@ -355,6 +375,18 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
             self._set_active_slot(new_slot, source=f"ssrc 0x{ssrc:08X}")
         elif ssrc not in self._camera_slots:
             self._camera_slots[ssrc] = new_slot
+
+    def _on_media_reestablished(self) -> None:
+        """The panel renewed the call in place: the relay may have moved.
+
+        The next new video SSRC belongs to that renewed media, not to a
+        camera change; ``_on_video_ssrc`` must fingerprint the frames again
+        instead of flipping the slot map.
+        """
+        self._media_reestablished = True
+        _LOGGER.debug(
+            "Camera selector: media re-established — the next SSRC waits for a frame check"
+        )
 
     def _set_active_slot(self, slot: str, *, source: str) -> None:
         """Publish a camera slot change to the entities and persist the route."""
@@ -385,6 +417,9 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
         self._route_id_candidate = None
         self._route_id_skip = skip_samples
         self._route_confidence = "unknown"
+        # A renewal flag belongs to the session that armed it; a new
+        # identification round supersedes it.
+        self._media_reestablished = False
         # A session that is already running may have spent its per-session
         # sample budget on an earlier round; give the new round a full one.
         session = self._video_session
@@ -550,6 +585,7 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
             if self._camera_ssrc is not None:
                 self._camera_slots[self._camera_ssrc] = slot
         self._route_confidence = confidence
+        self._media_reestablished = False
         self._route_id_pending = False
         await self._save_route_state()
 
@@ -1218,6 +1254,7 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
                 on_call_end=self._on_video_call_end,
                 on_timeout=self._on_video_call_end,
                 on_ring=self._on_ring_during_video,
+                on_media_reestablished=self._on_media_reestablished,
             )
             # Publish the session ONLY after start() has completed its
             # readiness gate (first real NAL queued).  Publishing earlier
@@ -1421,6 +1458,7 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
                 on_call_end=self._on_video_call_end,
                 on_timeout=self._on_video_call_end,
                 on_ring=self._on_ring_during_video,
+                on_media_reestablished=self._on_media_reestablished,
             )
             try:
                 renewal_ack_ts = (self._ctpp_init_ts + _CTR_INCR_BOTH) & 0xFFFFFFFF
