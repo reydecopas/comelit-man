@@ -61,6 +61,16 @@ CALIBRATE_CAMERA_SCHEMA = vol.Schema(
 )
 
 
+PROBE_SELECTOR_SCHEMA = vol.Schema(
+    {
+        vol.Optional("cycles", default=3): vol.All(
+            vol.Coerce(int), vol.Range(min=1, max=6)
+        ),
+        vol.Optional("config_entry_id"): cv.string,
+    }
+)
+
+
 def _service_target_entries(hass: HomeAssistant, entry_id: str | None) -> list:
     """Return the loaded Comelit entries a service call should target."""
     if entry_id:
@@ -103,6 +113,16 @@ async def _async_handle_calibrate_camera(hass: HomeAssistant, call: ServiceCall)
         await entry.runtime_data.async_calibrate_camera(call.data["label"])
     except RuntimeError as err:
         raise HomeAssistantError(str(err)) from err
+
+
+async def _async_handle_probe_selector(hass: HomeAssistant, call: ServiceCall) -> None:
+    """Measure whether one call from rest advances the selector relay."""
+    entry = _service_target_entries(hass, call.data.get("config_entry_id"))[0]
+    try:
+        results = await entry.runtime_data.async_probe_selector(call.data["cycles"])
+    except RuntimeError as err:
+        raise HomeAssistantError(str(err)) from err
+    _LOGGER.info("Selector probe finished: %s", results)
 
 _CARD_URL = "/comelit_man/comelit-intercom-card.js"
 _CARD_PATH = str(Path(__file__).parent / "www" / "comelit-intercom-card.js")
@@ -177,6 +197,12 @@ async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
         "calibrate_camera",
         partial(_async_handle_calibrate_camera, hass),
         schema=CALIBRATE_CAMERA_SCHEMA,
+    )
+    hass.services.async_register(
+        DOMAIN,
+        "probe_selector",
+        partial(_async_handle_probe_selector, hass),
+        schema=PROBE_SELECTOR_SCHEMA,
     )
     return True
 

@@ -8,7 +8,7 @@ The selector-moving half (toggle / open_entrance) is added separately.
 from __future__ import annotations
 
 import time
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from custom_components.comelit_man.coordinator import (
     ROUTE_ID_MAX_ATTEMPTS,
@@ -577,3 +577,52 @@ class TestOpenEntranceDirect:
         coord.async_open_door.assert_awaited_once()
         assert coord._active_camera_slot == "cam1"
         assert coord._route_confidence == "assumed"
+
+
+class TestProbeSelector:
+    """The diagnostic service must move the relay but never strike a door."""
+
+    async def test_probe_runs_stop_settle_and_one_call_per_cycle(self):
+        coord = _make_route_coordinator()
+        coord._active_camera_slot = "cam1"
+        coord._route_confidence = "measured"
+        coord.async_start_video = AsyncMock()
+        coord.async_stop_video = AsyncMock()
+        coord.async_open_door = AsyncMock()
+
+        with (
+            patch("custom_components.comelit_man.coordinator.RELAY_SETTLE_COOLDOWN", 0.0),
+            patch("custom_components.comelit_man.coordinator.asyncio.sleep", new=AsyncMock()),
+        ):
+            results = await coord.async_probe_selector(cycles=3)
+
+        # Baseline + one identified route per call.
+        assert [row["step"] for row in results] == [0, 1, 2, 3]
+        assert all(row["slot"] == "cam1" for row in results)
+        # Baseline view + three single calls; three stops in between.
+        assert coord.async_start_video.await_count == 4
+        assert coord.async_stop_video.await_count == 3
+        # The diagnostic never opens a door.
+        coord.async_open_door.assert_not_awaited()
+
+    async def test_probe_keeps_the_switch_settle_and_resets_audio_delay(self):
+        coord = _make_route_coordinator()
+        coord._active_camera_slot = "cam1"
+        coord._route_confidence = "measured"
+        coord.async_start_video = AsyncMock()
+        coord.async_stop_video = AsyncMock()
+        coord.async_open_door = AsyncMock()
+
+        sleep = AsyncMock()
+        with (
+            patch("custom_components.comelit_man.coordinator.RELAY_SETTLE_COOLDOWN", 5.5),
+            patch("custom_components.comelit_man.coordinator.asyncio.sleep", new=sleep),
+        ):
+            await coord.async_probe_selector(cycles=1)
+
+        sleep.assert_awaited_once_with(5.5)
+        for call in coord.async_start_video.await_args_list[1:]:
+            assert call.kwargs["force_restart"] is True
+            assert call.kwargs["relay_settle"] == 0.0
+        assert coord._video_reopen_after == 0.0
+        coord.async_open_door.assert_not_awaited()

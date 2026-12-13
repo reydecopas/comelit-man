@@ -73,3 +73,22 @@ calibrate_camera:
       selector:
         config_entry:
           integration: comelit_man
+
+probe_selector:
+  name: Probe camera selector
+  description: "Measure whether one call from rest advances the relay. It never opens a door."
+  fields:
+    cycles:
+      name: Cycles
+      description: Number of stop + settle + one-call attempts to run.
+      default: 3
+      selector:
+        number:
+          min: 1
+          max: 6
+          mode: box
+    config_entry_id:
+      required: false
+      selector:
+        config_entry:
+          integration: comelit_man

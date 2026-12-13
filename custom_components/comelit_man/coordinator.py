@@ -783,6 +783,60 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
         )
         return self._active_camera_slot
 
+    async def async_probe_selector(self, cycles: int = 3) -> list[dict[str, Any]]:
+        """Measure whether one call from rest advances the selector relay.
+
+        Safe by design: it only starts/stops sessions and fingerprints the
+        first frames, exactly like a plain view, and never strikes a door.
+        After recording the current route it repeats stop + hardware settle +
+        one call + identification. Strict alternation (cam1 → cam2 → cam1 …)
+        proves a single call from rest is enough; a repeated slot means the
+        panel did not advance and the direct path needs its priming call.
+        """
+        if not self._config or not self._client:
+            raise RuntimeError("Not connected")
+
+        results: list[dict[str, Any]] = []
+
+        # Baseline: identify where the relay is now (start a view if idle).
+        if self._video_session is None or not self._video_session.active:
+            await self.async_start_video(auto_timeout=True, by_user=True)
+        confidence = await self._wait_for_route_identification()
+        results.append(
+            {"step": 0, "slot": self._active_camera_slot, "confidence": confidence}
+        )
+        _LOGGER.info(
+            "Selector probe baseline: slot=%s (%s)",
+            self._active_camera_slot,
+            confidence,
+        )
+
+        for step in range(1, cycles + 1):
+            await self.async_stop_video()
+            self._video_reopen_after = 0.0
+            # async_stop_video already stamped the cooldown clock; wait the
+            # proven settle explicitly so the next call sees a released panel.
+            await asyncio.sleep(RELAY_SETTLE_COOLDOWN)
+            await self.async_start_video(
+                auto_timeout=True,
+                by_user=True,
+                force_restart=True,
+                relay_settle=0.0,
+            )
+            confidence = await self._wait_for_route_identification()
+            results.append(
+                {"step": step, "slot": self._active_camera_slot, "confidence": confidence}
+            )
+            _LOGGER.info(
+                "Selector probe call %d: one call from rest landed on %s (%s)",
+                step,
+                self._active_camera_slot,
+                confidence,
+            )
+
+        _LOGGER.info("Selector probe results: %s", results)
+        return results
+
     async def _open_ctpp_channels(self, client: IconaBridgeClient, config: DeviceConfig) -> int:
         """Open CTPP + CSPB channels and run the full init handshake.
 
