@@ -95,6 +95,10 @@ ROUTE_SLOTS = ("cam1", "cam2")
 # manual mode the relay rests on the first camera. The direct (unverified)
 # open path uses it to know that a switch is needed for the other entrance.
 REST_CAMERA_SLOT = "cam1"
+# How long an unverified direct route stays valid for a repeat tap. Within
+# this window the relay is still where the previous direct open left it, so
+# a second press can strike immediately instead of toggling one more step.
+DIRECT_ASSUMED_RETRY_WINDOW = 120.0
 ROUTE_EXTRA_REF_MAX = 3
 # A measured frame this far from the slot's existing references is a
 # different view of the same entrance (typically day vs night): keep it.
@@ -228,9 +232,10 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
         # "cam1"/"cam2" and the user-facing labels live in entry options.
         self._camera_slots: dict[int, str] = {}  # video ssrc -> slot
         self._camera_ssrc: int | None = None
-        # Panel routing state. cam1 is the panel's natural/default camera:
-        # fresh outbound calls always answer on it, and the relay returns
-        # there when the panel idles out (field-observed 2026-11-16).
+        # Panel routing state. cam1 is the panel's idle/rest camera
+        # (field-observed 2026-11-16). A call placed on the settled panel
+        # advances the relay exactly one step (probe 2026-12-13: cam1 → cam2
+        # → cam1 → cam2, all measured), so one call from rest is enough.
         self._active_camera_slot: str | None = "cam1"
         self._camera_slot_mono: float | None = None  # last slot change (monotonic)
         # Slot the first video SSRC of the session about to start should be
@@ -263,6 +268,9 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
         # (first reference, trusting the panel's idle default), "fallback"
         # (armed expectation after an inconclusive frame) or "unknown".
         self._route_confidence: str = "unknown"
+        # When the direct (unverified) path last left the relay on a target,
+        # so an immediate second tap can strike without moving it again.
+        self._route_assumed_mono: float = 0.0
         # Set when the panel ends the call and the session is renewed in
         # place. The panel re-arms its encoder then, so the next SSRC change
         # says nothing about the relay: the frames must decide again.
@@ -1224,9 +1232,12 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
 
         Intended for the manual use case: the selector rests on
         ``REST_CAMERA_SLOT``, the user asks for the other entrance and accepts
-        that the relay move is not confirmed from the camera image. With a
-        session already running on the target (verified or assumed by this
-        same path) the extra click is skipped.
+        that the relay move is not confirmed from the camera image. One call
+        on the settled panel advances exactly one step (measured 2026-12-13),
+        so reaching the other camera needs a single call — not the priming +
+        switching pair the first version used. A session already on the target,
+        a rest position already on it, or a direct open of the same target
+        within ``DIRECT_ASSUMED_RETRY_WINDOW`` skips the call entirely.
         """
         door = self._door_for_entrance(label)
         session_active = self._video_session is not None and self._video_session.active
@@ -1245,6 +1256,8 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
             not session_active
             and self._route_confidence == "assumed"
             and self._active_camera_slot == target
+            and time.monotonic() - self._route_assumed_mono
+            <= DIRECT_ASSUMED_RETRY_WINDOW
         )
         if same_route or rest_at_target or assumed_at_target:
             _LOGGER.info(
@@ -1257,10 +1270,11 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
         await self.async_open_door(door, relay=relay)
         # No fingerprint was taken: remember the position as assumed, not
         # verified. The select entity reports it as unknown (route_verified
-        # only accepts measured/learned/bootstrap), while a repeated direct
-        # tap on the same target can skip the switch.
+        # only accepts measured/learned/bootstrap), while a repeat direct tap
+        # on the same target can skip the switch.
         self._active_camera_slot = target
         self._route_confidence = "assumed"
+        self._route_assumed_mono = time.monotonic()
         self._route_id_pending = False
         self._route_id_done = True
         await self._notify_video_state_change()
@@ -1272,28 +1286,19 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
         )
 
     async def _async_switch_relay_direct(self, target: str) -> None:
-        """Advance the selector one step with the shortest proven sequence.
+        """Advance the selector one step with a single call.
 
-        The relay advances when a new call_init follows a fully released,
-        previously accepted call (see the HANGUP/ZERO fix). From idle that
-        needs a priming call first, because a call from rest alone does not
-        move the selector; with a session already running the priming call is
-        skipped and the switch is a single stop + start. The 5.5 s hardware
-        settle is kept: a too-short release lands on the old entrance and
-        would strike the wrong door.
+        Probe 2026-12-13 (three cycles, all measured): a call placed on the
+        settled panel advances the relay exactly one step (cam1 → cam2 → cam1
+        → cam2). The previous version primed with an extra call first, which
+        advanced twice and made the final route depend on where the relay
+        started. From rest no extra call is needed; with a live session the
+        call is preceded by the proven stop + 5.5 s hardware settle, because a
+        call placed too soon after RELEASE stays on the old entrance.
         """
         self._video_stopped_by_user = False
-        if not (self._video_session and self._video_session.active):
-            _LOGGER.info(
-                "open_entrance (direct): priming call from the rest position"
-            )
-            # The priming call lands on the manual rest camera; label it as
-            # such while it lasts (it is released a moment later).
-            self._camera_expectation = REST_CAMERA_SLOT
-            await self.async_start_video(
-                auto_timeout=True, by_user=True, identify_route=False
-            )
-        await self.async_stop_video()
+        if self._video_session is not None and self._video_session.active:
+            await self.async_stop_video()
         self._video_reopen_after = 0.0
         self._camera_expectation = target
         self._route_id_pending = False

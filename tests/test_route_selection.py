@@ -55,6 +55,7 @@ def _make_route_coordinator() -> ComelitLocalCoordinator:
     coordinator._route_id_candidate = None
     coordinator._route_id_skip = 0
     coordinator._route_confidence = "unknown"
+    coordinator._route_assumed_mono = 0.0
     coordinator._media_reestablished = False
     coordinator._video_reopen_after = 0.0
 
@@ -525,18 +526,19 @@ class TestOpenEntranceDirect:
         coord.async_open_door = AsyncMock()
         return coord
 
-    async def test_from_rest_primes_then_switches_and_opens(self):
+    async def test_from_rest_switches_with_one_call_and_opens(self):
         coord = self._coord()
         coord._active_camera_slot = "cam1"
 
         await coord.async_open_entrance("Casa", verify=False)
 
-        # Priming call + switching call; no fingerprint round.
-        assert coord.async_start_video.await_count == 2
-        for call in coord.async_start_video.await_args_list:
-            assert call.kwargs["identify_route"] is False
-        assert coord.async_start_video.await_args_list[1].kwargs["force_restart"] is True
-        coord.async_stop_video.assert_awaited_once()
+        # A single call from rest advances the relay one step (probe
+        # 2026-12-13); the old priming call was removed.
+        assert coord.async_start_video.await_count == 1
+        call = coord.async_start_video.await_args_list[0]
+        assert call.kwargs["identify_route"] is False
+        assert call.kwargs["force_restart"] is True
+        coord.async_stop_video.assert_not_awaited()
         coord.async_open_door.assert_awaited_once()
         assert coord._active_camera_slot == "cam2"
         assert coord._route_confidence == "assumed"
@@ -559,11 +561,24 @@ class TestOpenEntranceDirect:
         coord = self._coord()
         coord._active_camera_slot = "cam2"
         coord._route_confidence = "assumed"
+        coord._route_assumed_mono = time.monotonic()
 
         await coord.async_open_entrance("Casa", verify=False)
 
         coord.async_start_video.assert_not_awaited()
         coord.async_stop_video.assert_not_awaited()
+        coord.async_open_door.assert_awaited_once()
+
+    async def test_stale_assumed_route_switches_again(self):
+        """After a long idle the panel is back on cam1, so toggle once."""
+        coord = self._coord()
+        coord._active_camera_slot = "cam2"
+        coord._route_confidence = "assumed"
+        coord._route_assumed_mono = time.monotonic() - 600.0
+
+        await coord.async_open_entrance("Casa", verify=False)
+
+        assert coord.async_start_video.await_count == 1
         coord.async_open_door.assert_awaited_once()
 
     async def test_rest_camera_needs_no_switch(self):
