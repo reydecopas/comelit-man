@@ -311,6 +311,21 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
         return self._route_id_pending
 
     @property
+    def route_confidence(self) -> str:
+        """Return how the last route decision was reached (for diagnostics)."""
+        return self._route_confidence
+
+    @property
+    def route_verified(self) -> bool:
+        """Return True when the displayed slot came from a fingerprinted frame.
+
+        "measured"/"learned"/"bootstrap" are real frame decisions. A failed
+        round only keeps the last verified route for reference: the relay may
+        have moved since, so the value must not be presented as the truth.
+        """
+        return self._route_confidence in ("measured", "learned", "bootstrap")
+
+    @property
     def camera_slot_changed_at(self) -> float | None:
         """Return the monotonic time of the last camera-slot change."""
         return self._camera_slot_mono
@@ -538,15 +553,20 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
                 return
             fallback = self._camera_expectation
             self._camera_expectation = None
-            if fallback is not None:
-                self._set_active_slot(fallback, source="expectation fallback")
             confidence = "fallback" if fallback is not None else "unknown"
+            # Never publish an unverified slot: the panel's relay cannot be
+            # read back, and a wrong label both misleads the user and makes
+            # the matching selection a no-op (field-measured 2026-12-12:
+            # three toggles showed the same view while the label alternated).
+            # The last verified route stays on display; callers that act on
+            # the route refuse "fallback"/"unknown" anyway.
             _LOGGER.warning(
                 "Entrance route: could not identify the streaming panel "
-                "after %d frames (best distance %s) — %s",
+                "after %d frames (best distance %s) — keeping the last "
+                "verified route (%s)",
                 self._route_id_attempts,
                 distance,
-                f"assuming {fallback}" if fallback else "route unknown",
+                self._active_camera_slot,
             )
         else:
             if confidence == "measured" and self._route_id_candidate != slot:
@@ -744,6 +764,13 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
         # entrance (the panel switches during call setup): skip them instead
         # of learning the wrong door.
         self._begin_route_identification(skip_samples=2)
+        # A camera switch must re-call as soon as the relay has settled, as
+        # 1.6.0 did (5.5 s). The 20 s audio-reopen delay added by the new
+        # base pushes the call_out past the window in which the panel treats
+        # it as a fresh call, and the relay never advances (field-measured
+        # 2026-12-12: three toggles, identical frame). The delay still
+        # applies to a plain manual-view restart.
+        self._video_reopen_after = 0.0
         await self.async_start_video(
             auto_timeout=True,
             by_user=True,

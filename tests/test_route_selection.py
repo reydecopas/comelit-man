@@ -7,6 +7,7 @@ The selector-moving half (toggle / open_entrance) is added separately.
 
 from __future__ import annotations
 
+import time
 from unittest.mock import AsyncMock, MagicMock
 
 from custom_components.comelit_man.coordinator import (
@@ -55,6 +56,7 @@ def _make_route_coordinator() -> ComelitLocalCoordinator:
     coordinator._route_id_skip = 0
     coordinator._route_confidence = "unknown"
     coordinator._media_reestablished = False
+    coordinator._video_reopen_after = 0.0
 
     coordinator._notify_video_state_change = AsyncMock()
     return coordinator
@@ -329,7 +331,8 @@ class TestRouteIdentification:
         assert coord._route_id_pending is False
         assert coord._route_confidence == "unknown"
 
-    async def test_ambiguous_view_falls_back_to_the_armed_expectation(self):
+    async def test_ambiguous_view_does_not_publish_the_armed_expectation(self):
+        """An unverifiable view must not move the label to the guessed slot."""
         coord = _make_route_coordinator()
         coord._active_camera_slot = "cam1"
         coord._camera_expectation = "cam2"
@@ -339,7 +342,7 @@ class TestRouteIdentification:
 
         await coord._identify_route(0x0F0F0F0F0F0F0F0F)
 
-        assert coord._active_camera_slot == "cam2"
+        assert coord._active_camera_slot == "cam1"
         assert coord._camera_expectation is None
         assert coord._route_confidence == "fallback"
 
@@ -383,12 +386,15 @@ class TestToggleCameraSelection:
         coord.async_stop_video = AsyncMock()
         coord.async_start_video = AsyncMock()
         coord._notify_video_state_change = AsyncMock()
+        coord._video_reopen_after = time.monotonic() + 20  # audio-reopen pending
 
         slot = await coord.async_toggle_camera_selection()
 
         assert slot == "cam1"
         coord.async_stop_video.assert_awaited_once()
         assert coord._camera_expectation == "cam2"
+        # The 20 s audio-reopen delay must not postpone the switching call.
+        assert coord._video_reopen_after == 0.0
         coord.async_start_video.assert_awaited_once()
         kwargs = coord.async_start_video.await_args.kwargs
         assert kwargs["force_restart"] is True

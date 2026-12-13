@@ -74,6 +74,27 @@ def test_monitor_outbound_counter_wraps_without_changing_session_bytes():
     assert session._monitor_ack_timestamp(b"\x40\x18" + b"\xff" * 6) == 0x0000BC40
 
 
+async def test_renewal_notifies_the_owner_to_re_check_the_route():
+    """An in-place renewal re-arms the encoder; the owner must re-fingerprint."""
+    client = MagicMock()
+    renewed: list[bool] = []
+    session = VideoCallSession(client, MagicMock(), on_media_reestablished=lambda: renewed.append(True))
+    session._active = True
+    session._starting = False
+    session._call_counter = 0x100
+    end = bytes.fromhex("40 18 40 bc 6d e5 00 03 00 0e")
+    client.read_response = AsyncMock(side_effect=[end])
+    client.send_binary = AsyncMock()
+
+    async def renew(*args, **kwargs):
+        session._active = False
+        return args[-1]
+
+    session._inline_reestablish = AsyncMock(side_effect=renew)
+    await session._ctpp_monitor_loop(client, MagicMock(), "SB0000042", "SB100001", 0x100, 1, 2)
+    assert renewed == [True]
+
+
 async def test_missing_call_end_recovers_a_stale_video_session():
     """A silent media source must not remain advertised as streaming forever."""
     from custom_components.comelit_man.rtp_receiver import RtpReceiver

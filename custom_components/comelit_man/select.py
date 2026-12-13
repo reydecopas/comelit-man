@@ -63,7 +63,20 @@ class ComelitCameraSelector(ComelitEntity, SelectEntity):
 
     @property
     def current_option(self) -> str | None:
-        """Return the label of the currently active camera, if known."""
+        """Return the label of the verified active camera, if known.
+
+        An unverified slot is only the last route that could be proven, and
+        the relay may have moved since (field-measured 2026-12-12: the label
+        said Camera 2 over a Camera 1 image, so selecting Camera 2 was a
+        silent no-op). While a fresh round is still running the previous
+        label stays visible; once it fails, the entity reports unknown
+        instead of a stale camera.
+        """
+        if (
+            not self.coordinator.route_verified
+            and not self.coordinator.route_identification_pending
+        ):
+            return None
         slot = self.coordinator.active_camera_slot
         if slot is None:
             return None
@@ -76,9 +89,10 @@ class ComelitCameraSelector(ComelitEntity, SelectEntity):
         the relay one step, but not reliably, so reaching a camera needs a
         live session first — start one, wait for its frames to be
         identified, and toggle only when the confirmed panel is not the
-        requested one. When the view is inconclusive the relay is advanced
-        anyway (this is manual control and the live image is the ground
-        truth), with a warning.
+        requested one. When the view is inconclusive the stored slot is not
+        trustworthy (it may already be stale), so the option always moves
+        the relay once instead of silently doing nothing; the live image is
+        the ground truth for manual control.
         """
         slot = self.coordinator.slot_for_label(option)
         if slot is None:
@@ -89,13 +103,6 @@ class ComelitCameraSelector(ComelitEntity, SelectEntity):
             await self.coordinator.async_start_video(auto_timeout=True, by_user=True)
         confidence = await self.coordinator.async_wait_for_route()
         if confidence in ("unknown", "fallback", "timeout"):
-            # The live view is the ground truth for a manual switch, but the
-            # best guess already matching the request must not move the relay
-            # blindly: a fresh call can advance it by itself (field-measured
-            # 2026-11-27), which would land on the opposite camera.
-            if self.coordinator.active_camera_slot == slot:
-                _LOGGER.debug("Camera %s (%s) already selected (unverified)", option, slot)
-                return
             _LOGGER.warning(
                 "Camera selector: could not verify the streaming panel (%s) — "
                 "advancing the relay once; check the live view",
@@ -118,6 +125,7 @@ class ComelitCameraSelector(ComelitEntity, SelectEntity):
                 f"0x{ssrc:08X}": slot for ssrc, slot in self.coordinator.camera_slot_map.items()
             },
             "route_identification_pending": self.coordinator.route_identification_pending,
+            "route_confidence": self.coordinator.route_confidence,
             "route_references": {
                 slot: f"0x{reference:016X}"
                 for slot, reference in self.coordinator.route_references.items()
