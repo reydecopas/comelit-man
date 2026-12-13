@@ -534,8 +534,17 @@ class VideoCallSession:
             # Read and ACK device's CTPP RTPC link (0x1840/0x000A)
             call_counter = await self._ack_device_rtpc_link(client, ctpp, our_addr, entrance_addr, call_counter)
 
-            # The MT-6741W app proceeds directly to peer/accept. An extra
-            # HANGUP/ZERO here prevents manual-view audio from starting.
+            # Step 9b: initial HANGUP/ZERO (0x1840/0x0000) — "call accepted".
+            # 1.6.0 sent it and the selector relay advanced on every switch;
+            # the 1.5.13 base dropped it ("prevents manual-view audio"), and
+            # in the field the relay stopped moving (2026-12-12: three toggles
+            # showed the identical frame while the label alternated). The
+            # panel only treats a later call_init as a NEW call — and advances
+            # the relay — when the previous call reached this answered state.
+            call_counter += _CTR_INCR_BYTE4
+            hangup_zero = encode_call_response_ack(our_addr, entrance_addr, call_counter, prefix=0x1840)
+            await client.send_binary(ctpp, hangup_zero)
+            _LOGGER.debug("Sent initial HANGUP/ZERO (call accepted), counter=0x%08X", call_counter)
             self._outbound_device_rtpc = device_rtpc
 
             # Step 10: Set media req_id and start decoder immediately.

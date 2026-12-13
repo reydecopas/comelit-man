@@ -118,6 +118,10 @@ class FakeComelitDevice:
         self._ctpp_init_count: int = 0
         self._video_config_count: int = 0
         self._manual_peer_count: int = 0
+        # 0x1840/0x0000 "call accepted" must precede the manual peer: without
+        # it the panel never enters the answered state and the selector relay
+        # does not advance on the next call (field-measured 2026-12-12).
+        self.hangup_zero_count: int = 0
 
         # Set when the new-call answer_peer (0x1840/0x0070) is received
         self.renewal_done: asyncio.Event = asyncio.Event()
@@ -265,8 +269,11 @@ class FakeComelitDevice:
                 await self._on_codec_ack()
             elif action == 0x001A:  # VIDEO_CONFIG
                 await self._on_video_config()
+            elif action == 0x0000:
+                self.hangup_zero_count += 1
             elif len(body) >= 10 and body[8:10] == b"\x00\x70":
                 assert len(body) == 48 and body[22:24] == b"\x00\x00"
+                assert self.hangup_zero_count == 1, "HANGUP/ZERO must be sent before the peer"
                 await self._on_manual_peer()
             # 0x000A (rtpc_link from client), other → ignore
 
