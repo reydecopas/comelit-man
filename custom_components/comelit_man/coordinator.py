@@ -91,6 +91,10 @@ IMMEDIATE_RESWITCH_SETTLE = RELAY_SETTLE_COOLDOWN
 # cover the same entrance seen under different light (day vs IR/night).
 ROUTE_STORE_VERSION = 1
 ROUTE_SLOTS = ("cam1", "cam2")
+# Manual/idle position of the selector relay (field-stated by the user): in
+# manual mode the relay rests on the first camera. The direct (unverified)
+# open path uses it to know that a switch is needed for the other entrance.
+REST_CAMERA_SLOT = "cam1"
 ROUTE_EXTRA_REF_MAX = 3
 # A measured frame this far from the slot's existing references is a
 # different view of the same entrance (typically day vs night): keep it.
@@ -1034,7 +1038,12 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
         await self._notify_video_state_change()
 
     async def async_open_entrance(
-        self, label: str, *, stop_after: bool = False, relay: int | None = None
+        self,
+        label: str,
+        *,
+        stop_after: bool = False,
+        relay: int | None = None,
+        verify: bool = True,
     ) -> None:
         """Open the door routed to the entrance identified by a camera label.
 
@@ -1055,12 +1064,24 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
            route when the call ends).
         5. ``stop_after`` ends the session; by default it stays on (its own
            120 s timeout applies) so you can keep watching the entrance.
+
+        ``verify=False`` selects the direct path: no fingerprint, just advance
+        the relay one step from the manual rest position and strike. It is the
+        short sequence the user asked for when they are physically at the
+        intercom; the view is not proof, so the select entity is left
+        unverified ("assumed") instead of claiming a camera.
         """
         if not self._config or not self._client:
             raise RuntimeError("Not connected")
         target = self.slot_for_label(label)
         if target is None:
             raise RuntimeError(f"Unknown entrance label: {label!r}")
+
+        if not verify:
+            await self._async_open_entrance_direct(target, label, relay=relay)
+            if stop_after:
+                await self.async_stop_video()
+            return
 
         session = self._video_session
         if session is None or not session.active:
@@ -1109,20 +1130,7 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
                 f"{self._active_camera_slot} (last check: {confidence})"
             )
 
-        doors = self._config.doors
-        if not doors:
-            raise RuntimeError("No doors configured on the panel")
-        door = doors[0]
-        if len(doors) > 1:
-            matches = [d for d in doors if label.lower() in (d.name or "").lower()]
-            if matches:
-                door = matches[0]
-            else:
-                _LOGGER.warning(
-                    "open_entrance: %d doors and none named %r — opening the first",
-                    len(doors),
-                    label,
-                )
+        door = self._door_for_entrance(label)
         if relay is None:
             await self.async_open_door(door)
         else:
@@ -1136,6 +1144,114 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
 
         if stop_after:
             await self.async_stop_video()
+
+    def _door_for_entrance(self, label: str) -> Door:
+        """Return the configured door that belongs to an entrance label."""
+        doors = self._config.doors if self._config else []
+        if not doors:
+            raise RuntimeError("No doors configured on the panel")
+        door = doors[0]
+        if len(doors) > 1:
+            matches = [d for d in doors if label.lower() in (d.name or "").lower()]
+            if matches:
+                door = matches[0]
+            else:
+                _LOGGER.warning(
+                    "open_entrance: %d doors and none named %r — opening the first",
+                    len(doors),
+                    label,
+                )
+        return door
+
+    async def _async_open_entrance_direct(
+        self, target: str, label: str, *, relay: int | None = None
+    ) -> None:
+        """Advance the relay one step and open, without image verification.
+
+        Intended for the manual use case: the selector rests on
+        ``REST_CAMERA_SLOT``, the user asks for the other entrance and accepts
+        that the relay move is not confirmed from the camera image. With a
+        session already running on the target (verified or assumed by this
+        same path) the extra click is skipped.
+        """
+        door = self._door_for_entrance(label)
+        session_active = self._video_session is not None and self._video_session.active
+        same_route = (
+            session_active
+            and self._active_camera_slot == target
+            and self._route_confidence in (
+                "measured",
+                "learned",
+                "bootstrap",
+                "assumed",
+            )
+        )
+        rest_at_target = not session_active and target == REST_CAMERA_SLOT
+        assumed_at_target = (
+            not session_active
+            and self._route_confidence == "assumed"
+            and self._active_camera_slot == target
+        )
+        if same_route or rest_at_target or assumed_at_target:
+            _LOGGER.info(
+                "open_entrance (direct): relay already routed to %s — opening",
+                target,
+            )
+        else:
+            await self._async_switch_relay_direct(target)
+
+        await self.async_open_door(door, relay=relay)
+        # No fingerprint was taken: remember the position as assumed, not
+        # verified. The select entity reports it as unknown (route_verified
+        # only accepts measured/learned/bootstrap), while a repeated direct
+        # tap on the same target can skip the switch.
+        self._active_camera_slot = target
+        self._route_confidence = "assumed"
+        self._route_id_pending = False
+        self._route_id_done = True
+        await self._notify_video_state_change()
+        _LOGGER.info(
+            "open_entrance (direct): door relay fired for %r (camera %s, relay=%s)",
+            label,
+            target,
+            relay if relay is not None else door.output_index,
+        )
+
+    async def _async_switch_relay_direct(self, target: str) -> None:
+        """Advance the selector one step with the shortest proven sequence.
+
+        The relay advances when a new call_init follows a fully released,
+        previously accepted call (see the HANGUP/ZERO fix). From idle that
+        needs a priming call first, because a call from rest alone does not
+        move the selector; with a session already running the priming call is
+        skipped and the switch is a single stop + start. The 5.5 s hardware
+        settle is kept: a too-short release lands on the old entrance and
+        would strike the wrong door.
+        """
+        self._video_stopped_by_user = False
+        if not (self._video_session and self._video_session.active):
+            _LOGGER.info(
+                "open_entrance (direct): priming call from the rest position"
+            )
+            # The priming call lands on the manual rest camera; label it as
+            # such while it lasts (it is released a moment later).
+            self._camera_expectation = REST_CAMERA_SLOT
+            await self.async_start_video(
+                auto_timeout=True, by_user=True, identify_route=False
+            )
+        await self.async_stop_video()
+        self._video_reopen_after = 0.0
+        self._camera_expectation = target
+        self._route_id_pending = False
+        self._route_id_done = True
+        self._route_confidence = "unknown"
+        await self.async_start_video(
+            auto_timeout=True,
+            by_user=True,
+            force_restart=True,
+            relay_settle=IMMEDIATE_RESWITCH_SETTLE,
+            identify_route=False,
+        )
 
     async def async_open_door(self, door: Door, *, relay: int | None = None) -> None:
         """Open a door with the field-proven OPEN + CONFIRM strike.
@@ -1171,6 +1287,7 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
         by_user: bool = False,
         force_restart: bool = False,
         relay_settle: float | None = None,
+        identify_route: bool = True,
     ) -> VideoCallSession:
         """Start a video call session.
 
@@ -1190,6 +1307,9 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
                            (used by the camera selector toggle).
             relay_settle: override the hardware settling cooldown before the
                           new call (defaults to RELAY_SETTLE_COOLDOWN).
+            identify_route: fingerprint the new frames (default). Set False
+                          for the direct switch-and-open path, which trusts
+                          the route the panel was told to move to.
         """
         if not self._config:
             raise RuntimeError("Not configured")
@@ -1266,7 +1386,16 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
             # camera (cam1). Arm the route expectation BEFORE session.start()
             # because the readiness gate awaits the first video NAL, so the
             # SSRC hook fires inside it.
-            self._arm_outbound_camera_expectation()
+            if identify_route:
+                self._arm_outbound_camera_expectation()
+            else:
+                # Direct path: no fingerprint round. Keep the armed
+                # expectation (the slot the relay was just told to route to)
+                # and let the SSRC hook publish it as unverified.
+                self._route_id_pending = False
+                self._route_id_done = True
+                self._route_confidence = "unknown"
+                self._media_reestablished = False
 
             t0 = time.monotonic()
             _LOGGER.info("Video session starting (CTPP setup)")

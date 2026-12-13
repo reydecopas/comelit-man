@@ -46,6 +46,12 @@ open_entrance:
           min: 0
           max: 15
           mode: box
+    verify:
+      name: Verify the live view first
+      description: "When off, skip fingerprinting and just advance the relay one step before opening the lock."
+      default: true
+      selector:
+        boolean:
     config_entry_id:
       required: false
       selector:

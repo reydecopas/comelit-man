@@ -506,3 +506,74 @@ class TestOpenEntrance:
 
         assert coord.async_toggle_camera_selection.await_count == 3
         coord.async_open_door.assert_not_awaited()
+
+
+class TestOpenEntranceDirect:
+    """The user-requested no-verification path: switch one step and strike."""
+
+    def _coord(self) -> ComelitLocalCoordinator:
+        coord = _make_route_coordinator()
+        coord._config = MagicMock()
+        coord._config.doors = [MagicMock(output_index=1, name="Portal")]
+        coord.config_entry.options = {
+            "enable_notifications": True,
+            "camera_1_label": "Urbanización",
+            "camera_2_label": "Casa",
+        }
+        coord.async_start_video = AsyncMock()
+        coord.async_stop_video = AsyncMock()
+        coord.async_open_door = AsyncMock()
+        return coord
+
+    async def test_from_rest_primes_then_switches_and_opens(self):
+        coord = self._coord()
+        coord._active_camera_slot = "cam1"
+
+        await coord.async_open_entrance("Casa", verify=False)
+
+        # Priming call + switching call; no fingerprint round.
+        assert coord.async_start_video.await_count == 2
+        for call in coord.async_start_video.await_args_list:
+            assert call.kwargs["identify_route"] is False
+        assert coord.async_start_video.await_args_list[1].kwargs["force_restart"] is True
+        coord.async_stop_video.assert_awaited_once()
+        coord.async_open_door.assert_awaited_once()
+        assert coord._active_camera_slot == "cam2"
+        assert coord._route_confidence == "assumed"
+        assert coord.route_verified is False
+
+    async def test_skips_the_click_when_an_assumed_route_is_active(self):
+        coord = self._coord()
+        coord._video_session = MagicMock(active=True)
+        coord._active_camera_slot = "cam2"
+        coord._route_confidence = "assumed"
+
+        await coord.async_open_entrance("Casa", verify=False)
+
+        coord.async_start_video.assert_not_awaited()
+        coord.async_stop_video.assert_not_awaited()
+        coord.async_open_door.assert_awaited_once()
+
+    async def test_repeated_direct_tap_reuses_the_assumed_route(self):
+        """A second tap after a direct open must not toggle back to cam1."""
+        coord = self._coord()
+        coord._active_camera_slot = "cam2"
+        coord._route_confidence = "assumed"
+
+        await coord.async_open_entrance("Casa", verify=False)
+
+        coord.async_start_video.assert_not_awaited()
+        coord.async_stop_video.assert_not_awaited()
+        coord.async_open_door.assert_awaited_once()
+
+    async def test_rest_camera_needs_no_switch(self):
+        coord = self._coord()
+        coord._active_camera_slot = "cam2"  # stale store; the relay rests on cam1
+
+        await coord.async_open_entrance("Urbanización", verify=False)
+
+        coord.async_start_video.assert_not_awaited()
+        coord.async_stop_video.assert_not_awaited()
+        coord.async_open_door.assert_awaited_once()
+        assert coord._active_camera_slot == "cam1"
+        assert coord._route_confidence == "assumed"

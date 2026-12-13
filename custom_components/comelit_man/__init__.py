@@ -47,6 +47,7 @@ OPEN_ENTRANCE_SCHEMA = vol.Schema(
         vol.Required("label"): cv.string,
         vol.Optional("stop_after", default=False): cv.boolean,
         vol.Optional("relay"): cv.positive_int,
+        vol.Optional("verify", default=True): cv.boolean,
         vol.Optional("config_entry_id"): cv.string,
     }
 )
@@ -89,6 +90,7 @@ async def _async_handle_open_entrance(hass: HomeAssistant, call: ServiceCall) ->
             call.data["label"],
             stop_after=call.data["stop_after"],
             relay=call.data.get("relay"),
+            verify=call.data["verify"],
         )
     except RuntimeError as err:
         raise HomeAssistantError(str(err)) from err
