@@ -1225,8 +1225,13 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
         Intended for the manual use case: the selector rests on
         ``REST_CAMERA_SLOT``, the user asks for the other entrance and accepts
         that the relay move is not confirmed from the camera image. With a
-        session already running on the target (verified or assumed by this
-        same path) the extra click is skipped.
+        session already running on the target the extra click is skipped.
+
+        An idle ``assumed`` route is deliberately NOT trusted: the relay
+        returns to its rest position on its own after a while (field-confirmed
+        2026-12-13), so skipping the switch based on the last direct open
+        struck the previous entrance on a later press. From idle the full
+        priming + settle + switching sequence always runs.
         """
         door = self._door_for_entrance(label)
         session_active = self._video_session is not None and self._video_session.active
@@ -1241,12 +1246,7 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
             )
         )
         rest_at_target = not session_active and target == REST_CAMERA_SLOT
-        assumed_at_target = (
-            not session_active
-            and self._route_confidence == "assumed"
-            and self._active_camera_slot == target
-        )
-        if same_route or rest_at_target or assumed_at_target:
+        if same_route or rest_at_target:
             _LOGGER.info(
                 "open_entrance (direct): relay already routed to %s — opening",
                 target,
@@ -1257,8 +1257,8 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
         await self.async_open_door(door, relay=relay)
         # No fingerprint was taken: remember the position as assumed, not
         # verified. The select entity reports it as unknown (route_verified
-        # only accepts measured/learned/bootstrap), while a repeated direct
-        # tap on the same target can skip the switch.
+        # only accepts measured/learned/bootstrap); it is not used to skip a
+        # later switch because the relay goes back to rest on its own.
         self._active_camera_slot = target
         self._route_confidence = "assumed"
         self._route_id_pending = False

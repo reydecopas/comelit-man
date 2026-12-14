@@ -554,16 +554,18 @@ class TestOpenEntranceDirect:
         coord.async_stop_video.assert_not_awaited()
         coord.async_open_door.assert_awaited_once()
 
-    async def test_repeated_direct_tap_reuses_the_assumed_route(self):
-        """A second tap after a direct open must not toggle back to cam1."""
+    async def test_repeated_direct_tap_switches_again(self):
+        """The relay returns to rest, so an idle assumed route is not trusted."""
         coord = self._coord()
         coord._active_camera_slot = "cam2"
         coord._route_confidence = "assumed"
 
         await coord.async_open_entrance("Casa", verify=False)
 
-        coord.async_start_video.assert_not_awaited()
-        coord.async_stop_video.assert_not_awaited()
+        # A full priming + switching sequence runs even though the last direct
+        # open claimed cam2: the panel is back on rest and skips are unsafe.
+        assert coord.async_start_video.await_count == 2
+        coord.async_stop_video.assert_awaited_once()
         coord.async_open_door.assert_awaited_once()
 
     async def test_rest_camera_needs_no_switch(self):
