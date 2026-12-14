@@ -1,25 +1,11 @@
 # Panel scripts for the Comelit Man integration (copy of the 'script:' entries in HA's scripts.yaml).
 # Kept here so the working one-tap automations are versioned with the code.
 # No credentials or tokens: only service calls and entity-free labels.
+#
+# - comelit_abrir_urbanizacion         verified camera route (safe, ~18 s)
+# - comelit_abrir_urbanizacion_directo direct switch + open (no verification, ~13 s)
+# - comelit_abrir_portal               verified, home portal door
 
-comelit_test_relay1:
-  alias: "Comelit: abrir cam2 con relay 1"
-  icon: mdi:door-open
-  mode: single
-  sequence:
-  - action: comelit_man.open_entrance
-    data:
-      label: "Camera 2"
-      relay: 1
-comelit_test_relay2:
-  alias: "Comelit: abrir cam2 con relay 2"
-  icon: mdi:door-closed-lock
-  mode: single
-  sequence:
-  - action: comelit_man.open_entrance
-    data:
-      label: "Camera 2"
-      relay: 2
 comelit_abrir_urbanizacion:
   alias: "Comelit: abrir puerta urbanización"
   icon: mdi:gate-open
