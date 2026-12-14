@@ -71,6 +71,19 @@ PROBE_SELECTOR_SCHEMA = vol.Schema(
 )
 
 
+PROBE_FAST_DIRECT_SCHEMA = vol.Schema(
+    {
+        vol.Optional("cycles", default=2): vol.All(
+            vol.Coerce(int), vol.Range(min=1, max=3)
+        ),
+        vol.Optional("settle", default=5.5): vol.All(
+            vol.Coerce(float), vol.Range(min=0.0, max=15.0)
+        ),
+        vol.Optional("config_entry_id"): cv.string,
+    }
+)
+
+
 def _service_target_entries(hass: HomeAssistant, entry_id: str | None) -> list:
     """Return the loaded Comelit entries a service call should target."""
     if entry_id:
@@ -123,6 +136,21 @@ async def _async_handle_probe_selector(hass: HomeAssistant, call: ServiceCall) -
     except RuntimeError as err:
         raise HomeAssistantError(str(err)) from err
     _LOGGER.info("Selector probe finished: %s", results)
+
+
+async def _async_handle_probe_fast_direct(
+    hass: HomeAssistant, call: ServiceCall
+) -> None:
+    """Measure the early-stop direct sequence without opening any door."""
+    entry = _service_target_entries(hass, call.data.get("config_entry_id"))[0]
+    try:
+        results = await entry.runtime_data.async_probe_fast_direct(
+            cycles=call.data["cycles"],
+            settle=call.data["settle"],
+        )
+    except RuntimeError as err:
+        raise HomeAssistantError(str(err)) from err
+    _LOGGER.info("Fast-direct probe finished: %s", results)
 
 _CARD_URL = "/comelit_man/comelit-intercom-card.js"
 _CARD_PATH = str(Path(__file__).parent / "www" / "comelit-intercom-card.js")
@@ -203,6 +231,12 @@ async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
         "probe_selector",
         partial(_async_handle_probe_selector, hass),
         schema=PROBE_SELECTOR_SCHEMA,
+    )
+    hass.services.async_register(
+        DOMAIN,
+        "probe_fast_direct",
+        partial(_async_handle_probe_fast_direct, hass),
+        schema=PROBE_FAST_DIRECT_SCHEMA,
     )
     return True
 

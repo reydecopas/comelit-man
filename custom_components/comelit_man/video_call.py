@@ -134,6 +134,8 @@ class VideoCallSession:
         self._ctpp_task: asyncio.Task[None] | None = None
         self._active = False
         self._starting = False
+        # Seconds from start() to the "call accepted" HANGUP/ZERO (0x1840/0x0000).
+        self.accepted_seconds: float | None = None
         self._device_rtpc_req_id: int = 0
         # True when this session opened CTPP itself (notifications OFF).
         # False when reusing the coordinator-opened channel (notifications ON).
@@ -312,7 +314,7 @@ class VideoCallSession:
                 continue
         return call_counter
 
-    async def start(self) -> RtpReceiver:
+    async def start(self, stop_after_accepted: bool = False) -> RtpReceiver:
         """Execute the full TCP signaling sequence and start UDP receiver.
 
         The signaling flow matches the real Android app (from PCAP analysis):
@@ -320,9 +322,14 @@ class VideoCallSession:
         2. Call init → open UDPM → START UDP CONTROL
         3. Wait for call ACK → codec ack → codec exchange (with UDP running)
         4. Open 2x RTPC → RTPC link → video config → device RTPC → start media
+
+        With ``stop_after_accepted`` (probe only) it returns right after the
+        HANGUP/ZERO "call accepted" message, before waiting for media. The
+        session is active so the owner can release it with ``stop()``.
         """
         client = self._client
         self._starting = True
+        started_mono = time.monotonic()
 
         try:
             apt_addr = self._config.apt_address
@@ -546,6 +553,20 @@ class VideoCallSession:
             await client.send_binary(ctpp, hangup_zero)
             _LOGGER.debug("Sent initial HANGUP/ZERO (call accepted), counter=0x%08X", call_counter)
             self._outbound_device_rtpc = device_rtpc
+            self.accepted_seconds = time.monotonic() - started_mono
+
+            if stop_after_accepted:
+                # Probe only: stop here so the owner can measure whether a
+                # call accepted without video still advances the selector
+                # and releases cleanly. No media is started.
+                self._call_counter = call_counter
+                self._active = True
+                self._starting = False
+                _LOGGER.info(
+                    "Video call accepted in %.2fs (early stop, no media)",
+                    self.accepted_seconds,
+                )
+                return receiver
 
             # Step 10: Set media req_id and start decoder immediately.
             receiver.set_media_req_id(media_req_id)

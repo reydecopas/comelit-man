@@ -845,6 +845,144 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
         _LOGGER.info("Selector probe results: %s", results)
         return results
 
+    async def async_probe_fast_direct(
+        self, cycles: int = 2, settle: float = RELAY_SETTLE_COOLDOWN
+    ) -> list[dict[str, Any]]:
+        """Measure the early-stop direct sequence without ever striking a door.
+
+        Safe by design and additive: it only starts and stops calls and
+        fingerprints the full verification calls. Each cycle proves that an
+        early-stopped call (accepted, released without waiting for video)
+        still counts as a real call for the selector:
+
+        1. Full reference call -> identifies slot S (position after the call).
+        2. Early-stop call -> should advance the relay to the other slot and
+           release cleanly.
+        3. Full verification call -> advances again, so it must identify S.
+           Seeing the other slot means the early call did not advance or its
+           release did not register.
+
+        The probe refuses to run while a live view is active and always
+        releases any session it opened before returning.
+        """
+        if not self._config or not self._client:
+            raise RuntimeError("Not connected")
+        if self._video_session is not None and self._video_session.active:
+            raise RuntimeError("Stop the live view before running the fast-direct probe")
+        if cycles < 1:
+            raise RuntimeError("cycles must be at least 1")
+        if settle < 0:
+            raise RuntimeError("settle must not be negative")
+
+        good = ("measured", "learned", "bootstrap")
+        results: list[dict[str, Any]] = []
+        try:
+            for step in range(1, cycles + 1):
+                # 1. Reference full call: ensure any earlier teardown has
+                # settled, then learn where the relay is with video.
+                ref_t0 = time.monotonic()
+                ref_session = await self.async_start_video(
+                    auto_timeout=True,
+                    by_user=True,
+                    force_restart=True,
+                    relay_settle=settle if step == 1 else 0.0,
+                )
+                ref_video_s = time.monotonic() - ref_t0
+                ref_conf = await self._wait_for_route_identification()
+                ref_slot = self._active_camera_slot
+                await self.async_stop_video()
+                await asyncio.sleep(settle)
+
+                # 2. Early-stop call: accepted and released before media.
+                early_t0 = time.monotonic()
+                early_session = await self.async_start_video(
+                    auto_timeout=True,
+                    by_user=True,
+                    force_restart=True,
+                    relay_settle=0.0,
+                    identify_route=False,
+                    stop_after_accepted=True,
+                )
+                early_call_s = time.monotonic() - early_t0
+                early_accepted_s = early_session.accepted_seconds
+                stop_t0 = time.monotonic()
+                await self.async_stop_video()
+                early_stop_s = time.monotonic() - stop_t0
+                await asyncio.sleep(settle)
+
+                # 3. Verification full call: must land back on S.
+                ver_t0 = time.monotonic()
+                await self.async_start_video(
+                    auto_timeout=True,
+                    by_user=True,
+                    force_restart=True,
+                    relay_settle=0.0,
+                )
+                ver_video_s = time.monotonic() - ver_t0
+                ver_conf = await self._wait_for_route_identification()
+                ver_slot = self._active_camera_slot
+                await self.async_stop_video()
+                if step < cycles:
+                    # Leave the relay settled for the next reference call.
+                    await asyncio.sleep(settle)
+
+                ok = (
+                    ref_slot is not None
+                    and ver_slot is not None
+                    and ref_slot == ver_slot
+                    and ref_conf in good
+                    and ver_conf in good
+                )
+                row = {
+                    "step": step,
+                    "ok": ok,
+                    "reference_slot": ref_slot,
+                    "reference_confidence": ref_conf,
+                    "reference_accepted_s": (
+                        round(ref_session.accepted_seconds, 2)
+                        if ref_session.accepted_seconds is not None
+                        else None
+                    ),
+                    "reference_video_s": round(ref_video_s, 2),
+                    "early_call_s": round(early_call_s, 2),
+                    "early_accepted_s": (
+                        round(early_accepted_s, 2)
+                        if early_accepted_s is not None
+                        else None
+                    ),
+                    "early_stop_s": round(early_stop_s, 2),
+                    "verification_slot": ver_slot,
+                    "verification_confidence": ver_conf,
+                    "verification_video_s": round(ver_video_s, 2),
+                }
+                results.append(row)
+                _LOGGER.info(
+                    "Fast-direct probe cycle %d: ok=%s ref=%s (%s, accepted %.2fs, "
+                    "video %.2fs) early_call=%.2fs (+accepted %.2fs) stop=%.2fs "
+                    "verification=%s (%s, video %.2fs)",
+                    step,
+                    ok,
+                    ref_slot,
+                    ref_conf,
+                    row["reference_accepted_s"] or 0.0,
+                    ref_video_s,
+                    early_call_s,
+                    early_accepted_s or 0.0,
+                    early_stop_s,
+                    ver_slot,
+                    ver_conf,
+                    ver_video_s,
+                )
+        finally:
+            if self._video_session is not None:
+                with contextlib.suppress(Exception):
+                    await self.async_stop_video()
+            with contextlib.suppress(Exception):
+                await self._ensure_vip_listener()
+
+        _LOGGER.info("Fast-direct probe results: %s", results)
+        return results
+
     async def _open_ctpp_channels(self, client: IconaBridgeClient, config: DeviceConfig) -> int:
         """Open CTPP + CSPB channels and run the full init handshake.
 
@@ -1410,6 +1548,7 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
         force_restart: bool = False,
         relay_settle: float | None = None,
         identify_route: bool = True,
+        stop_after_accepted: bool = False,
     ) -> VideoCallSession:
         """Start a video call session.
 
@@ -1432,6 +1571,9 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
             identify_route: fingerprint the new frames (default). Set False
                           for the direct switch-and-open path, which trusts
                           the route the panel was told to move to.
+            stop_after_accepted: probe only. Return as soon as the panel
+                          accepts the call, before waiting for media. The
+                          caller must stop the session itself.
         """
         if not self._config:
             raise RuntimeError("Not configured")
@@ -1546,10 +1688,25 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
             # through a different code path and is not affected, so the
             # user-visible latency stays at ~3 s.
             try:
-                await session.start()
+                if stop_after_accepted:
+                    await session.start(stop_after_accepted=True)
+                else:
+                    # Keep the normal call signature identical for the
+                    # working paths (and their test doubles).
+                    await session.start()
                 if stop_generation != getattr(self, "_video_stop_generation", 0):
                     await session.stop(reason="stopped during startup")
                     raise RuntimeError("Video start cancelled by a newer stop request")
+                if stop_after_accepted:
+                    # Probe only: no media is flowing, so publish the session
+                    # just enough for async_stop_video() to release it and
+                    # skip the readiness signalling.
+                    self._video_session = session
+                    _LOGGER.info(
+                        "Video call accepted in %.1fs (early stop, no media)",
+                        time.monotonic() - t0,
+                    )
+                    return session
                 _LOGGER.info("Video session ready in %.1fs", time.monotonic() - t0)
                 if self._rtsp_server and session.rtp_receiver:
                     session.rtp_receiver.attach_backchannel_queue(self._rtsp_server.backchannel_queue)

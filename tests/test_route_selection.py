@@ -700,3 +700,73 @@ class TestProbeSelector:
             assert call.kwargs["relay_settle"] == 0.0
         assert coord._video_reopen_after == 0.0
         coord.async_open_door.assert_not_awaited()
+
+
+class TestProbeFastDirect:
+    """The fast-direct probe validates early-stop calls without a strike."""
+
+    def _coord(self, *, early_advances: bool = True):
+        coord = _make_route_coordinator()
+        coord._active_camera_slot = "cam1"
+        coord._route_confidence = "measured"
+        coord._video_session = None
+        coord.async_open_door = AsyncMock()
+        slot = {"value": "cam1"}
+
+        async def start(*args, **kwargs):
+            if not kwargs.get("stop_after_accepted") or early_advances:
+                slot["value"] = "cam2" if slot["value"] == "cam1" else "cam1"
+            coord._active_camera_slot = slot["value"]
+            coord._route_confidence = "measured"
+            session = MagicMock(
+                active=True,
+                accepted_seconds=1.1 if kwargs.get("stop_after_accepted") else 0.9,
+            )
+            coord._video_session = session
+            return session
+
+        async def stop(*args, **kwargs):
+            coord._video_session = None
+
+        coord.async_start_video = AsyncMock(side_effect=start)
+        coord.async_stop_video = AsyncMock(side_effect=stop)
+        coord._wait_for_route_identification = AsyncMock(return_value="measured")
+        return coord
+
+    async def test_early_stop_sequence_matches_reference_without_strike(self):
+        coord = self._coord()
+        with patch("custom_components.comelit_man.coordinator.asyncio.sleep", new=AsyncMock()):
+            results = await coord.async_probe_fast_direct(cycles=2, settle=0.5)
+
+        assert [row["step"] for row in results] == [1, 2]
+        assert all(row["ok"] is True for row in results)
+        assert [row["reference_slot"] for row in results] == ["cam2", "cam1"]
+        assert [row["verification_slot"] for row in results] == ["cam2", "cam1"]
+        assert results[0]["early_accepted_s"] == 1.1
+        # Three calls per cycle, never a door strike.
+        assert coord.async_start_video.await_count == 6
+        assert coord.async_stop_video.await_count == 6
+        coord.async_open_door.assert_not_awaited()
+        calls = coord.async_start_video.await_args_list
+        early = [calls[1], calls[4]]
+        for call in early:
+            assert call.kwargs["stop_after_accepted"] is True
+            assert call.kwargs["identify_route"] is False
+        for idx in (0, 2, 3, 5):
+            assert calls[idx].kwargs.get("stop_after_accepted") is None
+
+    async def test_reports_failure_when_early_call_does_not_advance(self):
+        coord = self._coord(early_advances=False)
+        with patch("custom_components.comelit_man.coordinator.asyncio.sleep", new=AsyncMock()):
+            results = await coord.async_probe_fast_direct(cycles=1, settle=0.5)
+
+        assert results[0]["ok"] is False
+        assert results[0]["reference_slot"] != results[0]["verification_slot"]
+
+    async def test_refuses_to_interrupt_an_active_view(self):
+        coord = self._coord()
+        coord._video_session = MagicMock(active=True)
+
+        with pytest.raises(RuntimeError, match="live view"):
+            await coord.async_probe_fast_direct(cycles=1)
+        coord.async_start_video.assert_not_awaited()

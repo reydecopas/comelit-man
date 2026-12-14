@@ -462,3 +462,66 @@ async def test_video_flow_session_stops_cleanly_without_renewal():
     finally:
         await client.disconnect()
         await device.stop()
+
+
+@pytest.mark.asyncio
+async def test_session_can_stop_after_call_accepted_without_video():
+    """Probe hook: a call accepted and released before media stays releasable."""
+    device = FakeComelitDevice()
+    await device.start()
+
+    client = IconaBridgeClient(device.host, device.port)
+    await client.connect()
+
+    mock_rtsp = MagicMock()
+    mock_rtsp.start = AsyncMock()
+    mock_rtsp.stop = AsyncMock()
+    mock_rtsp.reset = MagicMock()
+    mock_rtsp.nal_queue = asyncio.Queue()
+    mock_rtsp.audio_queue = asyncio.Queue()
+    mock_rtsp.rtp_queue = asyncio.Queue()
+
+    try:
+        await authenticate(client, "fake_token_32chars_exactly_pad00")
+        config = await get_device_config(client)
+
+        session = VideoCallSession(
+            client=client,
+            config=config,
+            auto_timeout=False,
+        )
+
+        with (
+            patch(
+                "custom_components.comelit_man.video_call.LocalRtspServer",
+                return_value=mock_rtsp,
+            ),
+            patch.object(RtpReceiver, "start_control", new_callable=AsyncMock),
+            patch.object(RtpReceiver, "start_keepalive"),
+            patch.object(RtpReceiver, "start_media", new_callable=AsyncMock) as start_media,
+            patch.object(
+                RtpReceiver,
+                "wait_for_first_video",
+                new_callable=AsyncMock,
+            ) as wait_video,
+            patch.object(RtpReceiver, "stop", new_callable=AsyncMock),
+        ):
+            await session.start(stop_after_accepted=True)
+
+            assert session.active is True
+            assert session.accepted_seconds is not None
+            # Let the fake device process the HANGUP/ZERO just sent.
+            await asyncio.sleep(0.05)
+            assert device.hangup_zero_count == 1
+            # The panel accepted the call; media was deliberately not started.
+            start_media.assert_not_awaited()
+            wait_video.assert_not_awaited()
+
+            await session.stop()
+
+        assert session.active is False
+        assert device.hangup_zero_count == 1
+
+    finally:
+        await client.disconnect()
+        await device.stop()
