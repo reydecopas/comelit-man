@@ -607,6 +607,24 @@ class TestOpenEntranceDirect:
             "comelit_open"
         }
 
+    async def test_verified_and_direct_strike_the_same_door(self):
+        """Both scripts must end in the same door + relay strike."""
+        door = MagicMock(output_index=1, name="Portal")
+        calls = {}
+        for verify, active in ((False, "cam1"), (True, "cam2")):
+            coord = self._coord()
+            coord._config.doors = [door]
+            coord._active_camera_slot = active
+            coord._wait_for_route_identification = AsyncMock(return_value="measured")
+            coord.async_toggle_camera_selection = AsyncMock()
+
+            await coord.async_open_entrance("Casa", verify=verify)
+
+            call = coord.async_open_door.await_args
+            calls[verify] = (call.args[0], call.kwargs.get("relay"))
+
+        assert calls[False] == calls[True] == (door, None)
+
     async def test_direct_open_reports_a_failure(self):
         coord = self._coord()
         coord._active_camera_slot = "cam1"
