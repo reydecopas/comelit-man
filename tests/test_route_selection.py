@@ -10,6 +10,8 @@ from __future__ import annotations
 import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+
 from custom_components.comelit_man.coordinator import (
     ROUTE_ID_MAX_ATTEMPTS,
     ComelitLocalCoordinator,
@@ -26,6 +28,7 @@ def _make_route_coordinator() -> ComelitLocalCoordinator:
     """Coordinator preconfigured for camera-slot tracking tests."""
     coordinator = ComelitLocalCoordinator.__new__(ComelitLocalCoordinator)
     coordinator.hass = MagicMock()
+    coordinator.hass.services.async_call = AsyncMock()
     coordinator.host = "127.0.0.1"
     coordinator.port = 64100
     coordinator.token = "fake_token"
@@ -567,6 +570,57 @@ class TestOpenEntranceDirect:
         assert coord.async_start_video.await_count == 2
         coord.async_stop_video.assert_awaited_once()
         coord.async_open_door.assert_awaited_once()
+
+    async def test_direct_open_publishes_progress_steps(self):
+        """The 13 s sequence reports each phase on HA and an optional phone."""
+        coord = self._coord()
+        coord.config_entry.options = {
+            "enable_notifications": True,
+            "camera_1_label": "Urbanización",
+            "camera_2_label": "Casa",
+            "progress_notify_service": "notify.mobile_app_pxl",
+        }
+        coord._active_camera_slot = "cam1"
+
+        await coord.async_open_entrance("Casa", verify=False)
+
+        calls = coord.hass.services.async_call.await_args_list
+        persistent = [
+            call.args[2]["message"]
+            for call in calls
+            if call.args[0] == "persistent_notification" and call.args[1] == "create"
+        ]
+        assert persistent == [
+            "Preparing the call…",
+            "Switching to Casa…",
+            "Opening the door…",
+            "Door opened ✓",
+        ]
+        phone = [
+            call.args[2]["message"]
+            for call in calls
+            if call.args[0] == "notify" and call.args[1] == "mobile_app_pxl"
+        ]
+        assert phone == persistent
+        # One tag keeps a single phone notification instead of stacking four.
+        assert {call.args[2]["data"]["tag"] for call in calls if call.args[0] == "notify"} == {
+            "comelit_open"
+        }
+
+    async def test_direct_open_reports_a_failure(self):
+        coord = self._coord()
+        coord._active_camera_slot = "cam1"
+        coord.async_open_door = AsyncMock(side_effect=RuntimeError("boom"))
+
+        with pytest.raises(RuntimeError, match="boom"):
+            await coord.async_open_entrance("Casa", verify=False)
+
+        messages = [
+            call.args[2]["message"]
+            for call in coord.hass.services.async_call.await_args_list
+            if call.args[0] == "persistent_notification" and call.args[1] == "create"
+        ]
+        assert messages[-1] == "Could not open Casa: boom"
 
     async def test_rest_camera_needs_no_switch(self):
         coord = self._coord()

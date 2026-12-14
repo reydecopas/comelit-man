@@ -6,6 +6,10 @@ MODEL = "6701W"
 
 CONF_HTTP_PORT = "http_port"
 CONF_ENABLE_NOTIFICATIONS = "enable_notifications"
+# Optional notify service (e.g. "notify.mobile_app_pxl") that receives the
+# step-by-step progress of an entrance open. The persistent notification is
+# always created; an empty value sends nothing to a phone.
+CONF_PROGRESS_NOTIFY_SERVICE = "progress_notify_service"
 # User-facing labels for the entrance panel's two cameras. The panel routes
 # two physical cameras (and the door strike) through a selector relay that
 # advances on every new call; which camera shows which door depends on the

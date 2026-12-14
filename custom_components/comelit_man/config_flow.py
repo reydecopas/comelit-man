@@ -23,6 +23,7 @@ from .const import (
     CONF_ENABLE_NOTIFICATIONS,
     CONF_HTTP_PORT,
     CONF_MICROPHONE_GAIN,
+    CONF_PROGRESS_NOTIFY_SERVICE,
     CONF_VIDEO_QUALITY,
     DEFAULT_CAMERA_LABEL_1,
     DEFAULT_CAMERA_LABEL_2,
@@ -372,6 +373,12 @@ class ComelitLocalOptionsFlow(config_entries.OptionsFlowWithReload):
                     vol.Optional(CONF_CAMERA_LABEL_1, default=label_1): str,
                     vol.Optional(CONF_CAMERA_LABEL_2, default=label_2): str,
                     vol.Optional(CONF_APT_SUBADDRESS, default=str(subaddress)): str,
+                    vol.Optional(
+                        CONF_PROGRESS_NOTIFY_SERVICE,
+                        default=self._config_entry.options.get(
+                            CONF_PROGRESS_NOTIFY_SERVICE, ""
+                        ),
+                    ): str,
                 }
             ),
         )

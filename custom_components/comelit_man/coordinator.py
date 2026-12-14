@@ -33,6 +33,7 @@ from .const import (
     CONF_CAMERA_LABEL_2,
     CONF_ENABLE_NOTIFICATIONS,
     CONF_MICROPHONE_GAIN,
+    CONF_PROGRESS_NOTIFY_SERVICE,
     CONF_VIDEO_QUALITY,
     DEFAULT_CAMERA_LABEL_1,
     DEFAULT_CAMERA_LABEL_2,
@@ -112,6 +113,13 @@ ROUTE_ID_MAX_ATTEMPTS = 8
 # The immediate re-call plus panel re-arm fits comfortably in this window.
 CAMERA_SWITCH_TIMEOUT = 20.0
 CAMERA_WAIT_POLL = 0.25
+
+# Progress feedback while an entrance open runs (it spends 13-18 s between
+# calls and hardware settles). One persistent notification is updated in
+# place; a mobile push reuses one tag so the phone shows a single entry.
+PROGRESS_NOTIFICATION_ID = f"{DOMAIN}_open_progress"
+PROGRESS_NOTIFICATION_TITLE = "Comelit"
+PROGRESS_NOTIFICATION_TAG = "comelit_open"
 
 
 def _assign_camera_slot(seen: dict[int, str], active: str | None, ssrc: int) -> str:
@@ -1072,6 +1080,45 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
             except Exception:
                 _LOGGER.exception("Error in video state change callback")
 
+    async def _publish_open_progress(self, message: str) -> None:
+        """Publish one step of an entrance open to HA and an optional phone.
+
+        Best-effort: a notification failure must never abort a door open.
+        The persistent notification is updated in place under a fixed id and
+        the phone push (when a notify service is configured) reuses one tag,
+        so both show a single entry that changes as the sequence advances.
+        """
+        try:
+            await self.hass.services.async_call(
+                "persistent_notification",
+                "create",
+                {
+                    "notification_id": PROGRESS_NOTIFICATION_ID,
+                    "title": PROGRESS_NOTIFICATION_TITLE,
+                    "message": message,
+                },
+                blocking=False,
+            )
+        except Exception:
+            _LOGGER.debug("Could not publish persistent open progress", exc_info=True)
+        service = (self.config_entry.options or {}).get(CONF_PROGRESS_NOTIFY_SERVICE) or ""
+        domain, _, name = str(service).strip().partition(".")
+        if not domain or not name:
+            return
+        try:
+            await self.hass.services.async_call(
+                domain,
+                name,
+                {
+                    "title": PROGRESS_NOTIFICATION_TITLE,
+                    "message": message,
+                    "data": {"tag": PROGRESS_NOTIFICATION_TAG},
+                },
+                blocking=False,
+            )
+        except Exception:
+            _LOGGER.debug("Could not publish phone open progress", exc_info=True)
+
     def _on_push_event(self, event: PushEvent) -> None:
         """Dispatch a push event to all registered callbacks."""
         for cb in list(self._push_callbacks):
@@ -1131,12 +1178,22 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
         if target is None:
             raise RuntimeError(f"Unknown entrance label: {label!r}")
 
-        if not verify:
-            await self._async_open_entrance_direct(target, label, relay=relay)
-            if stop_after:
-                await self.async_stop_video()
-            return
+        try:
+            if not verify:
+                await self._async_open_entrance_direct(target, label, relay=relay)
+            else:
+                await self._async_open_entrance_verified(target, label, relay=relay)
+        except Exception as err:
+            await self._publish_open_progress(f"Could not open {label}: {err}")
+            raise
+        if stop_after:
+            await self.async_stop_video()
 
+    async def _async_open_entrance_verified(
+        self, target: str, label: str, *, relay: int | None = None
+    ) -> None:
+        """Fingerprint the live view and advance the selector until it matches."""
+        await self._publish_open_progress("Checking which camera is routed…")
         session = self._video_session
         if session is None or not session.active:
             await self.async_start_video(auto_timeout=True, by_user=True)
@@ -1160,6 +1217,9 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
                 label,
                 attempt + 1,
                 self._active_camera_slot,
+            )
+            await self._publish_open_progress(
+                f"Switching to {label} (attempt {attempt + 1})…"
             )
             await self.async_toggle_camera_selection()
             confidence = await self._wait_for_route_identification()
@@ -1185,6 +1245,7 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
             )
 
         door = self._door_for_entrance(label)
+        await self._publish_open_progress("Opening the door…")
         if relay is None:
             await self.async_open_door(door)
         else:
@@ -1195,9 +1256,7 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
             target,
             relay if relay is not None else door.output_index,
         )
-
-        if stop_after:
-            await self.async_stop_video()
+        await self._publish_open_progress("Door opened ✓")
 
     def _door_for_entrance(self, label: str) -> Door:
         """Return the configured door that belongs to an entrance label."""
@@ -1251,9 +1310,14 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
                 "open_entrance (direct): relay already routed to %s — opening",
                 target,
             )
+            await self._publish_open_progress(
+                f"Already routed to {label} — opening the door…"
+            )
         else:
-            await self._async_switch_relay_direct(target)
+            await self._publish_open_progress("Preparing the call…")
+            await self._async_switch_relay_direct(target, label=label)
 
+        await self._publish_open_progress("Opening the door…")
         await self.async_open_door(door, relay=relay)
         # No fingerprint was taken: remember the position as assumed, not
         # verified. The select entity reports it as unknown (route_verified
@@ -1270,8 +1334,11 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
             target,
             relay if relay is not None else door.output_index,
         )
+        await self._publish_open_progress("Door opened ✓")
 
-    async def _async_switch_relay_direct(self, target: str) -> None:
+    async def _async_switch_relay_direct(
+        self, target: str, *, label: str | None = None
+    ) -> None:
         """Advance the selector one step with the shortest proven sequence.
 
         The relay advances when a new call_init follows a fully released,
@@ -1299,6 +1366,7 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
         self._route_id_pending = False
         self._route_id_done = True
         self._route_confidence = "unknown"
+        await self._publish_open_progress(f"Switching to {label or target}…")
         await self.async_start_video(
             auto_timeout=True,
             by_user=True,
